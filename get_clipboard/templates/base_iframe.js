@@ -17,3 +17,14 @@ document.addEventListener('click', function (e) {
         }
     }
 });
+
+document.addEventListener('dblclick', function () {
+    window.parent.postMessage({ type: 'edit' }, '*');
+});
+
+// The parent does not receive key events while the preview has the focus.
+document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape') {
+        window.parent.postMessage({ type: 'close' }, '*');
+    }
+});

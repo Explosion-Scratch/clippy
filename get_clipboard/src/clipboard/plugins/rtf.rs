@@ -5,6 +5,7 @@ use serde_json::json;
 
 use crate::clipboard::snapshot::{ClipboardSnapshot, FileOutput, human_kb};
 use crate::data::model::EntryKind;
+use crate::util::text::strip_rtf;
 
 use super::{
     ClipboardJsonFormat, ClipboardPlugin, DisplayContent, PluginCapture, PluginContext,
@@ -59,7 +60,6 @@ impl ClipboardPlugin for RtfPlugin {
             entry_kind: self.entry_kind(),
             priority: self.priority(),
             summary: Some(summary.clone()),
-            search_text: Some(String::from_utf8_lossy(rtf).into_owned()),
             files,
             metadata: json!({
                 "byteSize": rtf.len(),
@@ -72,9 +72,9 @@ impl ClipboardPlugin for RtfPlugin {
     fn to_clipboard_items(
         &self,
         ctx: &PluginContext<'_>,
-    ) -> Result<Vec<clipboard_rs::common::ClipboardContent>> {
+    ) -> Result<Vec<crate::clipboard::mac::ClipboardContent>> {
         let rtf = read_rtf(ctx)?;
-        Ok(vec![clipboard_rs::common::ClipboardContent::Rtf(rtf)])
+        Ok(vec![crate::clipboard::mac::ClipboardContent::Rtf(rtf)])
     }
 
     fn display_content(&self, ctx: &PluginContext<'_>) -> Result<DisplayContent> {
@@ -105,7 +105,6 @@ impl ClipboardPlugin for RtfPlugin {
             entry_kind: self.entry_kind(),
             priority: self.priority(),
             summary: Some(summary.clone()),
-            search_text: Some(rtf.clone()),
             files,
             metadata: json!({
                 "byteSize": rtf.len(),
@@ -117,7 +116,7 @@ impl ClipboardPlugin for RtfPlugin {
 
         Ok(PluginImport {
             capture,
-            clipboard_contents: vec![clipboard_rs::common::ClipboardContent::Rtf(rtf)],
+            clipboard_contents: vec![crate::clipboard::mac::ClipboardContent::Rtf(rtf)],
         })
     }
 
@@ -131,7 +130,7 @@ impl ClipboardPlugin for RtfPlugin {
 
     fn get_preview_data(&self, ctx: &PluginContext<'_>) -> Result<serde_json::Value> {
         let rtf_content = read_rtf(ctx)?;
-        let escaped = html_escape::encode_text(&rtf_content).to_string();
+        let escaped = html_escape::encode_text(&strip_rtf(&rtf_content)).to_string();
         Ok(json!({
             "content": escaped
         }))

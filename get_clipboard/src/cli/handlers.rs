@@ -1,21 +1,27 @@
 use crate::api;
 use crate::cli::args::{
     ApiArgs, Cli, Command, DirCommand, EntryKind as CliEntryKind, FilterFlags, HistoryArgs,
-    PermissionsCmd, SearchArgs, ServiceAction,
+    HistorySort, PermissionsCmd, SearchArgs, SearchSort, ServiceAction,
 };
+use crate::cli::stats_view;
 use crate::clipboard::plugins::{self, DisplayContent, ImageDisplay};
-use crate::config::{self, ensure_data_dir, load_config};
+use crate::data::index::data_dir;
 use crate::data::model::EntryMetadata;
 use crate::data::store::{
-    HistoryItem, SelectionFilter, copy_by_selector, delete_entry, human_size, load_history_items,
-    load_index, load_metadata, resolve_selector, stream_history_items,
+    HistoryItem, Located, copy_item, delete_entry, find_item, human_size, import_dir, item_dir,
+    load_history_items, load_metadata, move_data_dir, store_json_item, stream_history_items,
+    use_data_dir,
 };
-use crate::search::SearchOptions;
+use crate::fs::layout::write_atomic;
+use crate::search::{SearchOptions, SelectionFilter, SortOrder, parse_search_query};
 use crate::service::{self, ServiceStatus, permissions, watch};
 use crate::tui;
+use crate::util::cancel::CancelFlag;
 use crate::util::paste;
-use crate::util::time::{OffsetDateTime, format_iso, parse_date};
+use crate::util::text::{clip_chars, collapse_whitespace, fit_width};
+use crate::util::time::{OffsetDateTime, format_human, parse_date, to_local};
 use anyhow::{Context, Result, bail};
+use serde::Serialize;
 use serde_json::to_string_pretty;
 use std::{
     env,
@@ -36,7 +42,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
         .command
         .unwrap_or(Command::History(HistoryArgs::default()));
     match command {
-        Command::Interactive { query } => run_interactive(query),
+        Command::Interactive { query } => tui::start(query),
         Command::Copy { selector, filters } => copy_entry(&selector, &filters),
         Command::Delete { selector, filters } => delete_item(&selector, &filters),
         Command::Show {
@@ -51,7 +57,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
             };
             show_item(&selector, &filters, mode)
         }
-        Command::Watch => watch::run_watch(None),
+        Command::Watch => watch::run_watch(),
         Command::Service(args) => run_service(args.action),
         Command::Dir(args) => run_dir(args.command),
         Command::Search(args) => {
@@ -86,7 +92,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
         }
         Command::Export { path } => export_command(&path),
         Command::Import { path } => import_command(&path),
-        Command::Stats { json } => run_stats(&json),
+        Command::Stats { json } => stats_view::run(json),
         Command::Permissions { subcommand } => match subcommand {
             PermissionsCmd::Check => {
                 if permissions::check_accessibility() {
@@ -97,7 +103,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
                 }
             }
             PermissionsCmd::Request => {
-                permissions::request_accessibility();
+                permissions::request_accessibility()?;
                 println!("Opened System Settings to request permissions");
                 Ok(())
             }
@@ -105,45 +111,56 @@ pub fn dispatch(cli: Cli) -> Result<()> {
     }
 }
 
-fn run_interactive(query: Option<String>) -> Result<()> {
-    tui::start(query)
+/// Find an item by index, hash, the beginning of a hash or a search term.
+fn find(selector: &str, filters: &FilterFlags) -> Result<Located> {
+    let filter = build_selection_filter(filters, None);
+    if let Some(located) = find_item(selector, &filter)? {
+        return Ok(located);
+    }
+    if selector.parse::<usize>().is_err() {
+        // Searching also matches the beginning of a hash.
+        let options = SearchOptions {
+            query: Some(selector.to_string()),
+            filter,
+            limit: Some(1),
+            ..Default::default()
+        };
+        if let Some(item) = load_history_items(&options, &CancelFlag::default())?
+            .0
+            .pop()
+        {
+            return Ok(Located {
+                hash: item.metadata.hash,
+                offset: item.offset,
+                global_offset: item.global_offset,
+            });
+        }
+    }
+    bail!("No clipboard item found for {selector}")
 }
 
 fn copy_entry(selector: &str, filters: &FilterFlags) -> Result<()> {
-    let index = load_index()?;
-    let selection_filter = build_selection_filter(filters, None);
-    let target = resolve_selector(&index, selector, &selection_filter)
-        .with_context(|| format!("No clipboard item found for selector {selector}"))?;
-    let metadata = copy_by_selector(&target)?;
+    let metadata = copy_item(&find(selector, filters)?.hash)?;
     log_copy(&metadata);
     Ok(())
 }
 
 fn delete_item(selector: &str, filters: &FilterFlags) -> Result<()> {
-    let index = load_index()?;
-    let selection_filter = build_selection_filter(filters, None);
-    let target = resolve_selector(&index, selector, &selection_filter)
-        .with_context(|| format!("No clipboard item found for selector {selector}"))?;
-    let metadata = load_metadata(&target)?;
-    delete_entry(&target)?;
-    let summary = metadata
-        .summary
-        .clone()
-        .unwrap_or_else(|| target.chars().take(12).collect());
-    println!("Deleted {}", summary);
+    // Deleting whatever happens to match a search term would be a surprise.
+    let located = find_item(selector, &build_selection_filter(filters, None))?
+        .with_context(|| format!("No clipboard item with index or hash {selector}"))?;
+    let metadata = load_metadata(&located.hash)?;
+    delete_entry(&located.hash)?;
+    let summary = metadata.summary.unwrap_or(located.hash);
+    println!("Deleted {}", clip_chars(&summary, 100));
     Ok(())
 }
 
 fn show_item(selector: &str, filters: &FilterFlags, mode: OutputMode) -> Result<()> {
-    let index = load_index()?;
-    let selection_filter = build_selection_filter(filters, None);
-    let target = resolve_selector(&index, selector, &selection_filter)
-        .with_context(|| format!("No clipboard item found for selector {selector}"))?;
-    let metadata = load_metadata(&target)?;
-    let selector_index = selector.parse::<usize>().ok();
-    let config = load_config()?;
-    let data_dir = ensure_data_dir(&config)?;
-    let item_dir = data_dir.join(&metadata.relative_path);
+    let located = find(selector, filters)?;
+    let metadata = load_metadata(&located.hash)?;
+    let selector_index = Some(located.offset);
+    let item_dir = item_dir(&metadata.hash)?;
     let preferred_plugin = preferred_display_plugin(filters);
     let is_tty = io::stdout().is_terminal();
 
@@ -215,523 +232,196 @@ fn run_api(args: ApiArgs) -> Result<()> {
         .enable_all()
         .build()
         .context("Failed to initialize async runtime")?;
-    runtime.block_on(api::serve(args.port))?;
+    runtime.block_on(api::serve(args.port, args.exit_with_parent))?;
     Ok(())
 }
 
 fn run_dir(command: DirCommand) -> Result<()> {
-    let mut config = load_config().unwrap_or_default();
     match command {
-        DirCommand::Get => {
-            println!("{}", config.data_dir().display());
-            Ok(())
-        }
+        DirCommand::Get => println!("{}", data_dir()?.display()),
         DirCommand::Set { path } => {
-            config::io::set_data_dir(path)?;
-            Ok(())
+            println!("Using data directory {}", use_data_dir(&path)?.display());
+        }
+        DirCommand::Import { path } => {
+            let report = import_dir(&path)?;
+            println!(
+                "Added {} items, combined {} that existed in both",
+                report.added, report.combined
+            );
+            if report.failed > 0 {
+                bail!("{} items could not be read", report.failed);
+            }
         }
         DirCommand::Move { path } => {
-            config::io::move_data_dir(path)?;
-            config = load_config().unwrap_or_default();
-            println!("Moved data directory to {}", config.data_dir().display());
-            Ok(())
+            println!(
+                "Moved data directory to {}",
+                move_data_dir(&path)?.display()
+            );
         }
     }
+    Ok(())
 }
 
 fn export_command(path: &Path) -> Result<()> {
-    use serde::Serialize;
-    use std::fs::File;
-    use std::io::Write;
-
     #[derive(Serialize)]
     struct ExportData {
-        version: String,
+        version: &'static str,
         items: Vec<plugins::ClipboardJsonFullItem>,
     }
 
-    let index = load_index()?;
-    let config = load_config()?;
-    let data_dir = ensure_data_dir(&config)?;
-
-    let mut options = SearchOptions::default();
-    options.limit = None;
-
-    let (items, _) = load_history_items(&index, &options)?;
-    let mut export_items = Vec::new();
-
-    println!("Exporting {} items...", items.len());
-
-    for (i, item) in items.iter().enumerate() {
-        let item_dir = data_dir.join(&item.metadata.relative_path);
-        match plugins::build_full_json_item(&item.metadata, &item_dir, Some(item.offset), None) {
-            Ok(full_item) => {
-                export_items.push(full_item);
-                if (i + 1) % 100 == 0 {
-                    println!("  Processed {}/{} items", i + 1, items.len());
-                }
-            }
-            Err(e) => {
-                eprintln!("  Warning: Failed to export item {}: {}", item.metadata.hash, e);
-            }
+    let mut items = Vec::new();
+    stream_history_items(&SearchOptions::default(), &CancelFlag::default(), |item| {
+        let dir = item_dir(&item.metadata.hash)?;
+        match plugins::build_full_json_item(&item.metadata, &dir, Some(item.offset), None) {
+            Ok(full_item) => items.push(full_item),
+            Err(error) => eprintln!("Skipped item {}: {error:#}", item.metadata.hash),
         }
-    }
-
-    let export_data = ExportData {
-        version: env!("CARGO_PKG_VERSION").to_string(),
-        items: export_items,
-    };
-
-    let json = serde_json::to_string_pretty(&export_data)?;
-    let mut file = File::create(path)?;
-    file.write_all(json.as_bytes())?;
-
-    println!("Exported {} items to {}", export_data.items.len(), path.display());
+        Ok(true)
+    })?;
+    let count = items.len();
+    let json = serde_json::to_vec_pretty(&ExportData {
+        version: env!("CARGO_PKG_VERSION"),
+        items,
+    })?;
+    write_atomic(path, &json)?;
+    println!("Exported {count} items to {}", path.display());
     Ok(())
 }
 
 fn import_command(path: &Path) -> Result<()> {
-    use crate::data::store::store_json_item;
-    use serde::Deserialize;
-    use std::fs;
-
-    #[derive(Deserialize)]
-    struct ImportData {
-        version: String,
-        items: Vec<plugins::ClipboardJsonFullItem>,
-    }
-
-    let content = fs::read_to_string(path)
+    let content = std::fs::read_to_string(path)
         .with_context(|| format!("Failed to read {}", path.display()))?;
+    let items = plugins::parse_export(&content)?;
+    println!("Importing {} items…", items.len());
 
-    let import_data: ImportData = serde_json::from_str(&content)
-        .with_context(|| "Failed to parse import file")?;
-
-    println!("Importing from version {} ({} items)...", import_data.version, import_data.items.len());
-
-    let mut success_count = 0;
-    let mut skip_count = 0;
-    let mut error_count = 0;
-
-    for (i, item) in import_data.items.iter().enumerate() {
-        let summary = item.summary.as_deref().unwrap_or("(no summary)");
-        let truncated = {
-            let char_count = summary.chars().count();
-            if char_count > 50 {
-                let chars: String = summary.chars().take(47).collect();
-                format!("{}...", chars)
-            } else {
-                summary.to_string()
-            }
-        }.replace('\n', " ");
-
+    let mut imported = 0;
+    let mut failed = 0;
+    for item in &items {
         match store_json_item(item) {
-            Ok(_metadata) => {
-                success_count += 1;
-                println!("  [{}/{}] Imported: {}", i + 1, import_data.items.len(), truncated);
-            }
-            Err(e) => {
-                let err_str = e.to_string();
-                if err_str.contains("already exists") || err_str.contains("duplicate") {
-                    skip_count += 1;
-                    println!("  [{}/{}] Skipped (exists): {}", i + 1, import_data.items.len(), truncated);
-                } else {
-                    error_count += 1;
-                    eprintln!("  [{}/{}] Failed: {} - {}", i + 1, import_data.items.len(), truncated, e);
-                }
+            Ok(_) => imported += 1,
+            Err(error) => {
+                let summary = clip_chars(item.summary.as_deref().unwrap_or("(no summary)"), 50);
+                eprintln!("Failed to import {summary}: {error:#}");
+                failed += 1;
             }
         }
     }
-
-    println!("\nImport complete: {} imported, {} skipped, {} errors", success_count, skip_count, error_count);
+    println!("Imported {imported} items, {failed} failed");
     Ok(())
-}
-
-fn run_stats(json: &bool) -> Result<()> {
-    use std::collections::HashMap;
-    use serde::Serialize;
-
-    #[derive(Serialize)]
-    struct StatsOutput {
-        total_items: usize,
-        total_size: u64,
-        actual_storage_size: u64,
-        type_counts: HashMap<String, usize>,
-        largest_items: Vec<LargeItem>,
-    }
-
-    #[derive(Serialize, Clone)]
-    struct LargeItem {
-        hash: String,
-        kind: String,
-        storage_size: u64,
-        summary: Option<String>,
-    }
-
-    let index = load_index()?;
-    let config = load_config()?;
-    let data_dir = ensure_data_dir(&config)?;
-
-    let total_items = index.len();
-    let total_size: u64 = index.values().map(|r| r.byte_size).sum();
-
-    let mut type_counts: HashMap<String, usize> = HashMap::new();
-    let mut items_with_storage: Vec<(String, String, u64, Option<String>, usize)> = Vec::new();
-    let mut actual_storage_size: u64 = 0;
-
-    // Build ordered index to get offsets
-    let mut ordered: Vec<_> = index.values().collect();
-    ordered.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
-    let offsets: HashMap<String, usize> = ordered
-        .iter()
-        .enumerate()
-        .map(|(idx, record)| (record.hash.clone(), idx))
-        .collect();
-
-    for record in index.values() {
-        let kind_str = match record.kind {
-            crate::data::model::EntryKind::Text => "text",
-            crate::data::model::EntryKind::Image => "image",
-            crate::data::model::EntryKind::File => "file",
-            crate::data::model::EntryKind::Other => "other",
-        };
-        *type_counts.entry(kind_str.to_string()).or_insert(0) += 1;
-
-        let item_dir = data_dir.join(&record.relative_path);
-        let storage_bytes = compute_dir_storage(&item_dir);
-        actual_storage_size += storage_bytes;
-
-        let summary = record.summary.clone();
-        let offset = offsets.get(&record.hash).copied().unwrap_or(0);
-        items_with_storage.push((
-            record.hash.clone(),
-            kind_str.to_string(),
-            storage_bytes,
-            summary,
-            offset,
-        ));
-    }
-
-    items_with_storage.sort_by(|a, b| b.2.cmp(&a.2));
-    let largest: Vec<(LargeItem, usize)> = items_with_storage
-        .into_iter()
-        .take(20)
-        .map(|(hash, kind, storage_size, summary, offset)| {
-            (LargeItem {
-                hash,
-                kind,
-                storage_size,
-                summary,
-            }, offset)
-        })
-        .collect();
-
-    if *json {
-        let output = StatsOutput {
-            total_items,
-            total_size,
-            actual_storage_size,
-            type_counts,
-            largest_items: largest.iter().map(|(item, _)| item.clone()).collect(),
-        };
-        println!("{}", serde_json::to_string_pretty(&output)?);
-    } else {
-        println!("Clipboard Statistics");
-        println!("====================");
-        println!("Total items:    {}", total_items);
-        println!("Reported size:  {}", human_size(total_size));
-        println!("Storage size:   {}", human_size(actual_storage_size));
-        println!();
-        println!("By type:");
-        for (type_name, count) in &type_counts {
-            println!("  {:10} {}", type_name, count);
-        }
-        println!();
-        println!("Top 20 Largest Items (by storage):");
-        println!("{:<8} {:<10} {:<12} {}", "Index", "Type", "Size", "Summary");
-        println!("{}", "-".repeat(70));
-        for (item, offset) in largest.iter() {
-            let summary = item.summary.as_deref().unwrap_or("(no summary)");
-            let truncated = {
-                let char_count = summary.chars().count();
-                if char_count > 40 {
-                    let chars: String = summary.chars().take(37).collect();
-                    format!("{}...", chars)
-                } else {
-                    summary.to_string()
-                }
-            }.replace('\n', " ");
-            println!(
-                "{:<8} {:<10} {:<12} {}",
-                offset,
-                item.kind,
-                human_size(item.storage_size),
-                truncated
-            );
-        }
-    }
-
-    Ok(())
-}
-
-fn compute_dir_storage(path: &Path) -> u64 {
-    use std::fs;
-
-    if !path.exists() {
-        return 0;
-    }
-    
-    if path.is_file() {
-        return fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    }
-    
-    let mut total = 0u64;
-    if let Ok(entries) = fs::read_dir(path) {
-        for entry in entries.flatten() {
-            let entry_path = entry.path();
-            if entry_path.is_file() {
-                total += entry.metadata().map(|m| m.len()).unwrap_or(0);
-            } else if entry_path.is_dir() {
-                total += compute_dir_storage(&entry_path);
-            }
-        }
-    }
-    total
 }
 
 fn print_history(args: HistoryArgs, mode: OutputMode) -> Result<()> {
-    let index = load_index()?;
-    let HistoryArgs {
-        limit,
-        query,
-        kind,
-        from: from_str,
-        to: to_str,
-        sort,
-        filters,
-        ..
-    } = args;
-
-    let from = from_str.map(|value| parse_date(&value)).transpose()?;
-    let to = to_str.map(|value| parse_date(&value)).transpose()?;
-    let selection_filter = build_selection_filter(&filters, kind.clone());
-
-    let mut options = SearchOptions::default();
-    let is_interactive = io::stdout().is_terminal();
-    options.limit = limit.or_else(|| if is_interactive { Some(100) } else { None });
-    options.query = query;
-    options.filter = selection_filter;
-    options.from = from;
-    options.to = to;
-    options.sort = match sort {
-        Some(crate::cli::args::HistorySort::Date) => crate::search::SortOrder::Date,
-        Some(crate::cli::args::HistorySort::Copies) => crate::search::SortOrder::Copies,
-        Some(crate::cli::args::HistorySort::Type) => crate::search::SortOrder::Type,
-        None => crate::search::SortOrder::Date,
+    let is_tty = io::stdout().is_terminal();
+    let options = SearchOptions {
+        limit: args.limit.or(is_tty.then_some(100)),
+        query: args.query,
+        regex: args.regex,
+        filter: build_selection_filter(&args.filters, args.kind),
+        from: args.from.as_deref().map(parse_date).transpose()?,
+        to: args.to.as_deref().map(parse_date).transpose()?,
+        sort: match args.sort {
+            HistorySort::Date => SortOrder::Date,
+            HistorySort::Copies => SortOrder::Copies,
+            HistorySort::Type => SortOrder::Type,
+        },
+        ..Default::default()
     };
-
-    match mode {
-        OutputMode::Text => {
-            stream_history_items(&index, &options, |item| output_single_item(item, mode))
-        }
-        _ => {
-            let (items, _) = load_history_items(&index, &options)?;
-            output_history(&items, mode)
-        }
-    }
+    print_items(&options, mode)
 }
 
 fn run_search(args: SearchArgs, mode: OutputMode) -> Result<()> {
-    let index = load_index()?;
-    let SearchArgs {
-        query,
-        limit,
-        sort,
+    let (query, regex, mut filter) = parse_search_query(&args.query, args.regex);
+    let flags = build_selection_filter(&args.filters, None);
+    filter.include_text |= flags.include_text;
+    filter.include_image |= flags.include_image;
+    filter.include_file |= flags.include_file;
+    filter.include_formats.extend(flags.include_formats);
+    let options = SearchOptions {
+        limit: args.limit,
+        query: Some(query),
         regex,
-        filters,
-        ..
-    } = args;
-
-    let (query, is_regex, mut selection_filter) = crate::search::parse_search_query(&query, regex);
-    let extra_filter = build_selection_filter(&filters, None);
-
-    if extra_filter.include_text {
-        selection_filter.include_text = true;
-    }
-    if extra_filter.include_image {
-        selection_filter.include_image = true;
-    }
-    if extra_filter.include_file {
-        selection_filter.include_file = true;
-    }
-    if extra_filter.include_other {
-        selection_filter.include_other = true;
-    }
-    if extra_filter.include_html {
-        selection_filter.include_html = true;
-    }
-    selection_filter
-        .include_formats
-        .extend(extra_filter.include_formats);
-
-    let mut options = SearchOptions::default();
-    options.limit = limit;
-    options.query = Some(query);
-    options.filter = selection_filter;
-    options.regex = is_regex;
-    options.sort = match sort {
-        Some(crate::cli::args::SearchSort::Date) => crate::search::SortOrder::Date,
-        Some(crate::cli::args::SearchSort::Copies) => crate::search::SortOrder::Copies,
-        Some(crate::cli::args::SearchSort::Type) => crate::search::SortOrder::Type,
-        Some(crate::cli::args::SearchSort::Relevance) => crate::search::SortOrder::Relevance,
-        None => crate::search::SortOrder::Date,
+        filter,
+        sort: match args.sort {
+            SearchSort::Date => SortOrder::Date,
+            SearchSort::Copies => SortOrder::Copies,
+            SearchSort::Type => SortOrder::Type,
+            SearchSort::Relevance => SortOrder::Relevance,
+        },
+        ..Default::default()
     };
-
-    match mode {
-        OutputMode::Text => {
-            stream_history_items(&index, &options, |item| output_single_item(item, mode))
-        }
-        _ => {
-            let (items, _) = load_history_items(&index, &options)?;
-            output_history(&items, mode)
-        }
-    }
+    print_items(&options, mode)
 }
 
-fn output_single_item(item: &HistoryItem, mode: OutputMode) -> Result<bool> {
-    match mode {
+fn print_items(options: &SearchOptions, mode: OutputMode) -> Result<()> {
+    let cancel = CancelFlag::default();
+    let json = match mode {
         OutputMode::Text => {
-            let is_interactive = io::stdout().is_terminal();
-            let terminal_width = if is_interactive {
-                crossterm::terminal::size()
-                    .map(|(width, _)| width as usize)
-                    .unwrap_or(80)
-            } else {
-                usize::MAX
-            };
-
-            let timestamp = format_history_timestamp(item.metadata.last_seen);
-            let copies = item.metadata.copy_count;
-            
-            let config = load_config()?;
-            let data_dir = ensure_data_dir(&config)?;
-            let item_dir = data_dir.join(&item.metadata.relative_path);
-            
-            let raw_summary = plugins::build_summary(&item.metadata, &item_dir, is_interactive)
-                .unwrap_or_else(|| item.summary.clone());
-            
-            let summary = if is_interactive {
-                clip_summary_to_width(
-                    &raw_summary,
-                    terminal_width,
-                    item.offset,
-                    &timestamp,
-                    copies,
-                    item.global_offset,
-                )
-            } else {
-                clean_summary(&raw_summary)
-            };
-            let line = format!(
-                " {:>3} ({:>3}) [{} x{}]   {}",
-                item.offset, item.global_offset, timestamp, copies, summary
-            );
-            write_line(&line)
+            let is_tty = io::stdout().is_terminal();
+            let width = terminal_width();
+            stream_history_items(options, &cancel, |item| print_row(&item, is_tty, width))?;
+            return Ok(());
         }
-        _ => Ok(true),
-    }
-}
-
-fn output_history(items: &[HistoryItem], mode: OutputMode) -> Result<()> {
-    match mode {
         OutputMode::JsonFull => {
-            let config = load_config()?;
-            let data_dir = ensure_data_dir(&config)?;
-            let mut json_items = Vec::new();
-            for item in items {
-                let item_dir = data_dir.join(&item.metadata.relative_path);
-                json_items.push(plugins::build_full_json_item(
+            let mut items = Vec::new();
+            stream_history_items(options, &cancel, |item| {
+                let dir = item_dir(&item.metadata.hash)?;
+                items.push(plugins::build_full_json_item(
                     &item.metadata,
-                    &item_dir,
+                    &dir,
                     Some(item.offset),
                     None,
                 )?);
-            }
-            let output = to_string_pretty(&json_items)?;
-            if !write_line(&output)? {
-                return Ok(());
-            }
-            return Ok(());
+                Ok(true)
+            })?;
+            to_string_pretty(&items)?
         }
         OutputMode::JsonSimple => {
-            let config = load_config()?;
-            let data_dir = ensure_data_dir(&config)?;
-            let mut json_items = Vec::new();
-            for item in items {
-                let item_dir = data_dir.join(&item.metadata.relative_path);
-                json_items.push(plugins::build_json_item(
-                    &item.metadata,
-                    &item_dir,
-                    item.offset,
-                )?);
-            }
-            let output = to_string_pretty(&json_items)?;
-            if !write_line(&output)? {
-                return Ok(());
-            }
-            return Ok(());
+            let mut items = Vec::new();
+            stream_history_items(options, &cancel, |item| {
+                let dir = item_dir(&item.metadata.hash)?;
+                items.push(plugins::build_json_item(&item.metadata, &dir, item.offset)?);
+                Ok(true)
+            })?;
+            to_string_pretty(&items)?
         }
-        OutputMode::Text => {
-            let is_interactive = io::stdout().is_terminal();
-            let terminal_width = if is_interactive {
-                crossterm::terminal::size()
-                    .map(|(width, _)| width as usize)
-                    .unwrap_or(80)
-            } else {
-                usize::MAX
-            };
-
-            let config = load_config()?;
-            let data_dir = ensure_data_dir(&config)?;
-
-            for item in items {
-                let item_dir = data_dir.join(&item.metadata.relative_path);
-                let timestamp = format_history_timestamp(item.metadata.last_seen);
-                let copies = item.metadata.copy_count;
-                
-                let raw_summary = plugins::build_summary(&item.metadata, &item_dir, is_interactive)
-                    .unwrap_or_else(|| item.summary.clone());
-                
-                let summary = if is_interactive {
-                    clip_summary_to_width(
-                        &raw_summary,
-                        terminal_width,
-                        item.offset,
-                        &timestamp,
-                        copies,
-                        item.global_offset,
-                    )
-                } else {
-                    clean_summary(&raw_summary)
-                };
-                let line = format!(
-                    " {:>3} ({:>3}) [{} x{}]   {}",
-                    item.offset, item.global_offset, timestamp, copies, summary
-                );
-                if !write_line(&line)? {
-                    break;
-                }
-            }
-        }
-    }
-
+    };
+    write_line(&json)?;
     Ok(())
+}
+
+/// Columns of the terminal, or 80 when the output is not a terminal.
+pub(super) fn terminal_width() -> usize {
+    crossterm::terminal::size().map_or(80, |(width, _)| usize::from(width))
+}
+
+/// Every item takes exactly one row, whatever it contains.
+fn print_row(item: &HistoryItem, is_tty: bool, width: usize) -> Result<bool> {
+    let summary = plugins::build_summary(&item.metadata, &item_dir(&item.metadata.hash)?, is_tty)
+        .unwrap_or_else(|| item.summary().to_string());
+    // The second number is the position in the whole history. It only differs
+    // from the first one in filtered lists.
+    let position = if item.offset == item.global_offset {
+        format!("{:>5}", item.offset)
+    } else {
+        format!("{:>5} ({:>5})", item.offset, item.global_offset)
+    };
+    let copies = format!("x{}", item.metadata.copy_count);
+    let prefix = format!(
+        "{position}  {}  {copies:<4}  ",
+        format_history_timestamp(item.metadata.last_seen)
+    );
+    if is_tty {
+        let summary = fit_width(&summary, width.saturating_sub(prefix.len()));
+        write_line(&format!("\u{1b}[2m{prefix}\u{1b}[0m{summary}"))
+    } else {
+        write_line(&format!("{prefix}{}", collapse_whitespace(&summary)))
+    }
 }
 
 fn render_display(content: DisplayContent, is_tty: bool) -> Result<()> {
     match content {
         DisplayContent::Text(text) => {
-            if !write_text_block(&text)? {
+            if !write_line(&text)? {
                 return Ok(());
             }
             Ok(())
@@ -762,7 +452,8 @@ fn render_image(image: &ImageDisplay, is_tty: bool) -> Result<()> {
     if terminal_supports_images() {
         let mut config = ViuerConfig::default();
         config.restore_cursor = false;
-        if viuer::print_from_file(&image.path, &config).is_ok() {
+        let decoded = image::open(&image.path);
+        if decoded.is_ok_and(|decoded| viuer::print(&decoded, &config).is_ok()) {
             return Ok(());
         }
     }
@@ -849,102 +540,46 @@ fn bool_word(flag: bool) -> &'static str {
 }
 
 fn log_copy(metadata: &EntryMetadata) {
-    let summary = metadata
-        .summary
-        .clone()
-        .unwrap_or_else(|| metadata.hash.chars().take(12).collect());
-    let snippet = clean_summary(&summary);
-    eprintln!("Copied: {}", snippet);
+    let summary = metadata.summary.as_deref().unwrap_or(&metadata.hash);
+    eprintln!("Copied: {}", clip_chars(summary, 100));
 }
 
+/// Details go to standard error so that the content can be piped.
 fn log_item_details(metadata: &EntryMetadata, item_dir: &Path) -> Result<()> {
-    let mut details = Vec::new();
-    details.push(("date".to_string(), format_iso(metadata.last_seen)));
-    details.push(("copies".to_string(), metadata.copy_count.to_string()));
-    details.push(("hash".to_string(), metadata.hash.clone()));
-    details.push(("size".to_string(), human_size(metadata.byte_size)));
-    details.push(("path".to_string(), item_dir.to_string_lossy().to_string()));
-    details.push(("kind".to_string(), format!("{:?}", metadata.kind)));
-    if let Some(summary) = &metadata.summary {
-        details.push(("summary".to_string(), clean_summary(summary)));
+    let mut details = vec![
+        ("first copied", format_human(metadata.first_seen)),
+        ("last copied", format_human(metadata.last_seen)),
+        ("copies", metadata.copy_count.to_string()),
+        ("size", human_size(metadata.byte_size)),
+        ("hash", metadata.hash.clone()),
+        ("path", item_dir.display().to_string()),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_string(), value))
+    .collect::<Vec<_>>();
+    details.extend(plugins::build_detail_log(metadata, item_dir)?);
+    let is_tty = io::stderr().is_terminal();
+    for (key, value) in details {
+        if is_tty {
+            eprintln!("\u{1b}[2m{key:>12}  {value}\u{1b}[0m");
+        } else {
+            eprintln!("{key}: {value}");
+        }
     }
-    for (key, value) in plugins::build_detail_log(metadata, item_dir)? {
-        details.push((key, value));
-    }
-    let message = details
-        .into_iter()
-        .map(|(k, v)| format!("{}={}", k, v))
-        .collect::<Vec<_>>()
-        .join(" ");
-    eprintln!("\u{001b}[2m[details] {}\u{001b}[0m", message);
     Ok(())
 }
 
 fn format_history_timestamp(dt: OffsetDateTime) -> String {
     use time::macros::format_description;
-    let format = format_description!("[month]/[day]@[hour]:[minute]");
-    dt.format(&format).unwrap_or_else(|_| dt.to_string())
+    let format = format_description!("[year]-[month]-[day] [hour]:[minute]");
+    to_local(dt)
+        .format(&format)
+        .unwrap_or_else(|_| dt.to_string())
 }
 
-fn clean_summary(input: &str) -> String {
-    let clean = input.replace('\n', " ").replace('\r', " ");
-    let trimmed = clean.trim();
-    if trimmed.is_empty() {
-        "(empty)".into()
-    } else {
-        trimmed.to_string()
-    }
-}
-
-fn clip_summary_to_width(
-    input: &str,
-    terminal_width: usize,
-    index: usize,
-    timestamp: &str,
-    copies: u64,
-    global_index: usize,
-) -> String {
-    let clean = clean_summary(input);
-    let prefix = format!(
-        "{} ({}) [{} x{}]   ",
-        index, global_index, timestamp, copies
-    );
-    let prefix_len = prefix.chars().count();
-
-    if terminal_width <= prefix_len {
-        return String::new();
-    }
-
-    let available_width = terminal_width - prefix_len;
-    if available_width == 0 {
-        return String::new();
-    }
-
-    let char_count = clean.chars().count();
-    if char_count <= available_width {
-        return clean;
-    }
-
-    if available_width <= 3 {
-        return clean.chars().take(available_width).collect();
-    }
-
-    let truncated: String = clean.chars().take(available_width - 3).collect();
-    format!("{}...", truncated)
-}
-
-fn write_line(line: &str) -> Result<bool> {
+pub(super) fn write_line(line: &str) -> Result<bool> {
     let mut stdout = io::stdout();
     match writeln!(stdout, "{}", line) {
-        Ok(()) => Ok(true),
-        Err(err) if err.kind() == ErrorKind::BrokenPipe => Ok(false),
-        Err(err) => Err(err.into()),
-    }
-}
-
-fn write_text_block(text: &str) -> Result<bool> {
-    let mut stdout = io::stdout();
-    match writeln!(stdout, "{}", text) {
         Ok(()) => Ok(true),
         Err(err) if err.kind() == ErrorKind::BrokenPipe => Ok(false),
         Err(err) => Err(err.into()),

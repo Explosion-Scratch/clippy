@@ -1,5 +1,10 @@
-use crate::data::model::{EntryKind, SearchIndex, SearchIndexRecord};
-use crate::util::time::OffsetDateTime;
+use crate::data::model::{EntryKind, SearchIndexRecord};
+use crate::util::cancel::CancelFlag;
+use crate::util::time::{Date, OffsetDateTime, to_local};
+use anyhow::{Context, Result};
+use regex::{Regex, RegexBuilder};
+use std::cmp::Reverse;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Default)]
 pub struct SelectionFilter {
@@ -70,6 +75,8 @@ pub struct SearchOptions {
     pub filter: SelectionFilter,
     pub from: Option<OffsetDateTime>,
     pub to: Option<OffsetDateTime>,
+    /// First and last local day on which the items were copied for the first time.
+    pub added: Option<(Date, Date)>,
     pub sort: SortOrder,
     pub order: SortDirection,
     pub regex: bool,
@@ -78,112 +85,137 @@ pub struct SearchOptions {
 #[derive(Debug, Clone)]
 pub struct SearchHit {
     pub hash: String,
-    pub summary: Option<String>,
-    pub kind: EntryKind,
-    pub byte_size: u64,
+    /// Position among the matches.
     pub offset: usize,
+    /// Position in the whole history, newest first.
     pub global_offset: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct SearchResult {
     pub hits: Vec<SearchHit>,
     pub has_more: bool,
-    pub total: usize,
 }
 
-pub fn search(index: &SearchIndex, options: &SearchOptions) -> SearchResult {
-    let normalized_query = options.query.as_ref().and_then(|query| {
-        let trimmed = query.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.to_lowercase())
+/// What an item has to contain to match a query.
+enum Matcher {
+    Everything,
+    /// All words, in any order. Case is ignored.
+    Words {
+        words: Vec<Regex>,
+        hash_prefix: Option<String>,
+    },
+    Pattern(Regex),
+}
+
+impl Matcher {
+    fn new(query: &str, is_regex: bool) -> Result<Self> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Ok(Matcher::Everything);
         }
-    });
+        if is_regex {
+            return Ok(Matcher::Pattern(case_insensitive(query)?));
+        }
+        let words = query
+            .split_whitespace()
+            .map(|word| case_insensitive(&regex::escape(word)))
+            .collect::<Result<_>>()?;
+        let looks_like_hash = query.len() >= 8 && query.bytes().all(|b| b.is_ascii_hexdigit());
+        Ok(Matcher::Words {
+            words,
+            hash_prefix: looks_like_hash.then(|| query.to_ascii_lowercase()),
+        })
+    }
 
-    let from = options.from.as_ref();
-    let to = options.to.as_ref();
+    fn matches(&self, record: &SearchIndexRecord) -> bool {
+        let contains = |pattern: &Regex| {
+            [&record.search_text, &record.summary]
+                .into_iter()
+                .flatten()
+                .any(|text| pattern.is_match(text))
+        };
+        match self {
+            Matcher::Everything => true,
+            Matcher::Pattern(pattern) => contains(pattern),
+            Matcher::Words { words, hash_prefix } => {
+                words.iter().all(contains)
+                    || hash_prefix
+                        .as_ref()
+                        .is_some_and(|prefix| record.hash.starts_with(prefix))
+            }
+        }
+    }
+}
 
-    let mut all_records: Vec<_> = index.values().collect();
-    // Sort by Date first to establish "stable indices"
-    all_records.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
+fn case_insensitive(pattern: &str) -> Result<Regex> {
+    RegexBuilder::new(pattern)
+        .case_insensitive(true)
+        .build()
+        .with_context(|| format!("Invalid search pattern: {pattern}"))
+}
 
-    let mut indexed_records: Vec<(usize, &SearchIndexRecord)> =
-        all_records.into_iter().enumerate().collect();
+/// Search every record. `records` must be sorted newest first.
+pub fn search(
+    records: &[Arc<SearchIndexRecord>],
+    options: &SearchOptions,
+    cancel: &CancelFlag,
+) -> Result<SearchResult> {
+    let query = options.query.as_deref().unwrap_or_default().trim();
+    let matcher = Matcher::new(query, options.regex)?;
+    let limit = options.limit.unwrap_or(usize::MAX);
+    let wanted = options.offset.saturating_add(limit);
+    let is_match = |record: &SearchIndexRecord| {
+        in_range(record, options.from.as_ref(), options.to.as_ref())
+            && options.added.is_none_or(|(first, last)| {
+                (first..=last).contains(&to_local(record.first_seen).date())
+            })
+            && options.filter.matches(record)
+            && matcher.matches(record)
+    };
+
+    let mut matches: Vec<(usize, &Arc<SearchIndexRecord>)> = Vec::new();
+    // Records are already in the default order, so that search can stop as
+    // soon as the requested page is complete.
+    let is_newest_first = options.sort == SortOrder::Date && options.order == SortDirection::Desc;
+    for (position, record) in records.iter().enumerate() {
+        if position % 128 == 0 {
+            cancel.check()?;
+        }
+        if is_match(record) {
+            matches.push((position, record));
+            if is_newest_first && matches.len() > wanted {
+                break;
+            }
+        }
+    }
 
     match options.sort {
-        SortOrder::Date => { /* already sorted in desc order */ }
-        SortOrder::Copies => {
-            indexed_records.sort_by(|(_, a), (_, b)| b.copy_count.cmp(&a.copy_count))
-        }
-        SortOrder::Type => indexed_records.sort_by(|(_, a), (_, b)| {
-            let kind_a = format!("{:?}", a.kind);
-            let kind_b = format!("{:?}", b.kind);
-            kind_a.cmp(&kind_b)
-        }),
+        SortOrder::Date => {}
+        SortOrder::Copies => matches.sort_by_key(|(_, record)| Reverse(record.copy_count)),
+        SortOrder::Type => matches.sort_by_key(|(_, record)| record.kind.as_str()),
         SortOrder::Relevance => {
-            if let Some(query) = &normalized_query {
-                indexed_records.sort_by(|(_, a), (_, b)| {
-                    let score_a = calculate_relevance(a, query);
-                    let score_b = calculate_relevance(b, query);
-                    score_b.cmp(&score_a)
-                });
-            }
+            let query = query.to_lowercase();
+            matches.sort_by_cached_key(|(_, record)| Reverse(relevance(record, &query)));
         }
     }
-
-    // Apply sort direction (reverse if ascending)
     if options.order == SortDirection::Asc {
-        indexed_records.reverse();
+        matches.reverse();
     }
 
-    let records: Vec<_> = indexed_records
-        .iter()
-        .filter(|(_, record)| in_range(record, from, to))
-        .filter(|(_, record)| options.filter.matches(record))
-        .collect();
-
-    let limit = options.limit.unwrap_or(usize::MAX);
-    let mut hits = Vec::new();
-    let mut total_matches = 0;
-    let mut collected = 0;
-    let mut has_more = false;
-
-    for (global_position, record) in records {
-        let record = *record;
-        if let Some(query) = normalized_query.as_ref() {
-            if !query_matches(record, query, options.regex) {
-                continue;
-            }
-        }
-
-        total_matches += 1;
-        if total_matches <= options.offset {
-            continue;
-        }
-
-        if collected >= limit {
-            has_more = true;
-            break;
-        }
-
-        collected += 1;
-        hits.push(SearchHit {
+    let has_more = matches.len() > wanted;
+    let hits = matches
+        .into_iter()
+        .enumerate()
+        .skip(options.offset)
+        .take(limit)
+        .map(|(offset, (global_offset, record))| SearchHit {
             hash: record.hash.clone(),
-            summary: record.summary.clone(),
-            kind: record.kind.clone(),
-            byte_size: record.byte_size,
-            offset: total_matches - 1,
-            global_offset: *global_position,
-        });
-    }
-
-    SearchResult {
-        hits,
-        has_more,
-        total: total_matches,
-    }
+            offset,
+            global_offset,
+        })
+        .collect();
+    Ok(SearchResult { hits, has_more })
 }
 
 fn in_range(
@@ -199,116 +231,26 @@ fn in_range(
     }
 }
 
-fn query_matches(record: &SearchIndexRecord, query: &str, is_regex: bool) -> bool {
-    if is_regex {
-        if let Ok(re) = regex::RegexBuilder::new(query)
-            .case_insensitive(true)
-            .build()
-        {
-            if re.is_match(&record.hash) {
-                return true;
-            }
-            if record
-                .summary
-                .as_ref()
-                .map(|summary| re.is_match(summary))
-                .unwrap_or(false)
-            {
-                return true;
-            }
-            return record
-                .search_text
-                .as_ref()
-                .map(|text| re.is_match(text))
-                .unwrap_or(false);
-        }
-    }
-
-    if record.hash.to_lowercase().contains(query) {
-        return true;
-    }
-
-    if record
-        .summary
-        .as_ref()
-        .map(|summary| summary.to_lowercase().contains(query))
-        .unwrap_or(false)
-    {
-        return true;
-    }
-
-    record
-        .search_text
-        .as_ref()
-        .map(|text| text.to_lowercase().contains(query))
-        .unwrap_or(false)
-}
-
 fn contains_format(formats: &[String], needle: &str) -> bool {
     formats
         .iter()
         .any(|format| format.to_ascii_lowercase().contains(needle))
 }
 
-fn calculate_relevance(record: &SearchIndexRecord, query: &str) -> u32 {
-    // Note: Regex relevance scoring is simplified to boolean match for now
-    // as calculating "how much" it matches is complex and potentially slow.
-    // We fall back to standard string matching for relevance if not regex,
-    // or if regex we could try to see if it matches.
-    // For now, let's keep the existing logic which assumes 'query' is a string literal.
-    // If the user passed a regex, this might give low scores if the regex syntax
-    // doesn't literally appear in the text, but that's acceptable for a first pass.
-
-    let hash = record.hash.to_lowercase();
-    let mut score = if hash == query {
-        100
-    } else if hash.contains(query) {
-        80
-    } else if let Some(summary) = &record.summary {
-        let summary = summary.to_lowercase();
-        if summary == query {
-            90
-        } else if summary.starts_with(query) {
-            70
-        } else if summary.contains(query) {
-            60
-        } else if let Some(text) = &record.search_text {
-            if text.to_lowercase().contains(query) {
-                40
-            } else {
-                0
-            }
-        } else {
-            0
-        }
-    } else if let Some(text) = &record.search_text {
-        if text.to_lowercase().contains(query) {
-            40
-        } else {
-            0
-        }
+/// Closer matches in shorter items rank higher.
+fn relevance(record: &SearchIndexRecord, query: &str) -> u32 {
+    let summary = record.summary.as_deref().unwrap_or_default().to_lowercase();
+    let score = if summary == query {
+        1_000
+    } else if summary.starts_with(query) {
+        700
+    } else if summary.contains(query) {
+        500
     } else {
-        0
+        200
     };
-
-    if score > 0 {
-        let content_len = record
-            .summary
-            .as_ref()
-            .map(|s| s.len())
-            .or_else(|| record.search_text.as_ref().map(|t| t.len()))
-            .unwrap_or(0) as f64;
-
-        let length_boost = if content_len > 0.0 {
-            (1000.0 / (content_len + 100.0)).max(0.5)
-        } else {
-            1.0
-        };
-
-        score = (score as f64 * length_boost).round() as u32;
-    }
-
-    score
+    let length = record.search_text.as_deref().unwrap_or(&summary).len();
+    score + 200_u32.saturating_sub(u32::try_from(length / 20).unwrap_or(u32::MAX))
 }
 
 pub fn parse_search_query(query: &str, force_regex: bool) -> (String, bool, SelectionFilter) {
@@ -340,15 +282,12 @@ pub fn parse_search_query(query: &str, force_regex: bool) -> (String, bool, Sele
             }
             "@color" => {
                 // Matches hex, rgb, rgba, hsl, hsla
-                final_query = r"(#[0-9a-fA-F]{3,6}|rgba?\([^)]+\)|hsla?\([^)]+\))".to_string();
+                final_query = r"(#[0-9a-fA-F]{3,8}\b|rgba?\([^)]+\)|hsla?\([^)]+\))".to_string();
                 is_regex = true;
             }
             "@path" => {
-                // Matches file paths (Unix/Windows)
-                final_query = r"(/[^/ ]*)+/?|[a-zA-Z]:\\[^\\]*".to_string();
+                final_query = r"^(~|/[^/\s]|[a-zA-Z]:\\)[^\n]*$".to_string();
                 is_regex = true;
-                filter.include_file = true; // Also include file types
-                filter.include_text = true; // And text that looks like paths
             }
             _ => {
                 // Check for @[thing] syntax
@@ -368,19 +307,23 @@ pub fn parse_search_query(query: &str, force_regex: bool) -> (String, bool, Sele
 mod tests {
     use super::*;
     use crate::data::model::{EntryKind, SearchIndexRecord};
-    use time::OffsetDateTime;
 
-    fn create_record(hash: &str, kind: EntryKind, formats: Vec<String>, summary: Option<String>) -> SearchIndexRecord {
+    fn create_record(
+        hash: &str,
+        kind: EntryKind,
+        formats: Vec<String>,
+        summary: Option<String>,
+    ) -> SearchIndexRecord {
         SearchIndexRecord {
             hash: hash.to_string(),
-            last_seen: OffsetDateTime::now_utc(),
+            first_seen: OffsetDateTime::UNIX_EPOCH,
+            last_seen: OffsetDateTime::UNIX_EPOCH,
             kind,
             copy_count: 1,
             summary,
             search_text: None,
             detected_formats: formats,
             byte_size: 100,
-            relative_path: "".to_string(),
         }
     }
 
@@ -388,8 +331,11 @@ mod tests {
     fn test_parse_search_query_link() {
         let (query, is_regex, _) = parse_search_query("@link", false);
         assert!(is_regex);
-        let re = regex::RegexBuilder::new(&query).case_insensitive(true).build().unwrap();
-        
+        let re = regex::RegexBuilder::new(&query)
+            .case_insensitive(true)
+            .build()
+            .unwrap();
+
         assert!(re.is_match("https://google.com"));
         assert!(re.is_match("http://example.com/foo"));
         assert!(!re.is_match("foo https://google.com bar"));
@@ -399,7 +345,10 @@ mod tests {
     fn test_parse_search_query_email() {
         let (query, is_regex, _) = parse_search_query("@email", false);
         assert!(is_regex);
-        let re = regex::RegexBuilder::new(&query).case_insensitive(true).build().unwrap();
+        let re = regex::RegexBuilder::new(&query)
+            .case_insensitive(true)
+            .build()
+            .unwrap();
 
         assert!(re.is_match("test@example.com"));
         assert!(re.is_match("foo.bar@baz.co.uk"));
@@ -412,10 +361,69 @@ mod tests {
         let (_, _, filter) = parse_search_query("@html", false);
         assert!(filter.include_html);
 
-        let record_html = create_record("1", EntryKind::Text, vec!["public.html".to_string()], None);
-        let record_text = create_record("2", EntryKind::Text, vec!["public.utf8-plain-text".to_string()], None);
+        let record_html =
+            create_record("1", EntryKind::Text, vec!["public.html".to_string()], None);
+        let record_text = create_record(
+            "2",
+            EntryKind::Text,
+            vec!["public.utf8-plain-text".to_string()],
+            None,
+        );
 
         assert!(filter.matches(&record_html));
         assert!(!filter.matches(&record_text));
+    }
+
+    fn find(summaries: &[&str], query: &str, regex: bool) -> Vec<String> {
+        let records: Vec<_> = summaries
+            .iter()
+            .map(|summary| {
+                let summary = Some(summary.to_string());
+                Arc::new(create_record("0", EntryKind::Text, Vec::new(), summary))
+            })
+            .collect();
+        let options = SearchOptions {
+            query: Some(query.to_string()),
+            regex,
+            ..Default::default()
+        };
+        search(&records, &options, &CancelFlag::default())
+            .unwrap()
+            .hits
+            .iter()
+            .map(|hit| summaries[hit.global_offset].to_string())
+            .collect()
+    }
+
+    #[test]
+    fn words_match_in_any_order_and_case() {
+        let items = ["Quarterly Report (final).pdf", "report", "QUARTERLY"];
+        assert_eq!(find(&items, "report quarterly", false), [items[0]]);
+        assert_eq!(find(&items, "(FINAL)", false), [items[0]]);
+    }
+
+    #[test]
+    fn patterns_keep_their_character_classes() {
+        assert_eq!(find(&["a b", "ab"], r"^\S+$", true), ["ab"]);
+    }
+
+    #[test]
+    fn pages_continue_where_the_previous_one_ended() {
+        let records: Vec<_> = (0..5)
+            .map(|_| Arc::new(create_record("0", EntryKind::Text, Vec::new(), None)))
+            .collect();
+        let page = |offset| {
+            let options = SearchOptions {
+                offset,
+                limit: Some(2),
+                ..Default::default()
+            };
+            let result = search(&records, &options, &CancelFlag::default()).unwrap();
+            let offsets: Vec<_> = result.hits.iter().map(|hit| hit.offset).collect();
+            (offsets, result.has_more)
+        };
+        assert_eq!(page(0), (vec![0, 1], true));
+        assert_eq!(page(2), (vec![2, 3], true));
+        assert_eq!(page(4), (vec![4], false));
     }
 }

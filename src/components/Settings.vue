@@ -2,314 +2,172 @@
 import { ref, onMounted, onUnmounted } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import { getVersion } from '@tauri-apps/api/app';
-import { save, open as openDialog, ask } from '@tauri-apps/plugin-dialog';
-import { writeFile, readFile } from '@tauri-apps/plugin-fs';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { openPath } from '@tauri-apps/plugin-opener';
-import { enable, disable, isEnabled } from '@tauri-apps/plugin-autostart';
+import { save, open as openDialog, ask, message } from '@tauri-apps/plugin-dialog';
+import { useTauriEvent } from '../composables';
+import { DEFAULT_ACCENT } from '../utils/accent';
 import ShortcutRecorder from './ShortcutRecorder.vue';
 import AccentColorPicker from './AccentColorPicker.vue';
 
-const appVersion = ref('0.1.0');
+const JSON_FILTERS = [{ name: 'JSON Files', extensions: ['json'] }];
+
+const appVersion = ref('');
 const itemCount = ref(0);
 const databaseSize = ref(0);
 const currentDataDir = ref('');
-const isDeleting = ref(false);
-const isExporting = ref(false);
-const isImporting = ref(false);
-
 const shortcut = ref('Control+P');
-const displayShortcut = ref('⌃P');
-const isSavingShortcut = ref(false);
-const isRecordingShortcut = ref(false);
-let escCancelledRecording = false;
+const accentColor = ref(DEFAULT_ACCENT);
+const openAtLogin = ref(false);
+/** Whether Clippy may paste into other apps, or null while that is unknown. */
+const canPaste = ref(null);
+/** The action that is running, for example `export`. */
+const busy = ref(null);
 
-const accentColor = ref('#20b2aa');
-const launchOnLogin = ref(false);
-const isUpdatingAutostart = ref(false);
-
-const modifierMap = {
-  Control: '⌃',
-  Alt: '⌥',
-  Shift: '⇧',
-  Meta: '⌘'
-};
-
-const keyDisplayMap = {
-  ArrowUp: '↑',
-  ArrowDown: '↓',
-  ArrowLeft: '←',
-  ArrowRight: '→',
-  Escape: 'Esc',
-  Backspace: '⌫',
-  Delete: '⌦',
-  Enter: '↵',
-  Tab: '⇥',
-  Space: 'Space'
-};
-
-function formatShortcutDisplay(shortcutStr) {
-  const parts = shortcutStr.split('+');
-  return parts.map(part => {
-    if (modifierMap[part]) return modifierMap[part];
-    if (keyDisplayMap[part]) return keyDisplayMap[part];
-    return part.length === 1 ? part.toUpperCase() : part;
-  }).join('');
-}
-
-async function onShortcutChange(newShortcut) {
+async function loadSettings() {
   try {
-    isSavingShortcut.value = true;
-    
-    await invoke('unregister_main_shortcut').catch(() => {});
-    
     const settings = await invoke('get_settings');
-    await invoke('set_settings', {
-      settings: {
-        ...settings,
-        shortcut: newShortcut
-      }
-    });
-    
-    await invoke('register_main_shortcut');
-    
-    shortcut.value = newShortcut;
-    displayShortcut.value = formatShortcutDisplay(newShortcut);
+    shortcut.value = settings.shortcut;
+    accentColor.value = settings.accent_color;
+    openAtLogin.value = await invoke('is_open_at_login');
   } catch (error) {
-    console.error('Failed to save shortcut:', error);
-    alert('Failed to save shortcut: ' + error);
-  } finally {
-    isSavingShortcut.value = false;
+    console.error('Failed to load the settings:', error);
   }
 }
 
-async function loadShortcut() {
+async function loadPermission() {
   try {
-    const stored = await invoke('get_configured_shortcut');
-    shortcut.value = stored;
-    displayShortcut.value = formatShortcutDisplay(stored);
+    canPaste.value = await invoke('is_accessibility_allowed');
   } catch (error) {
-    console.error('Failed to load shortcut:', error);
+    console.error('Failed to check the accessibility permission:', error);
   }
 }
 
 async function loadStats() {
   try {
-    itemCount.value = await invoke('db_get_count');
-    databaseSize.value = await invoke('db_get_size');
-    currentDataDir.value = await invoke('get_sidecar_dir');
+    const [stats, dataDir] = await Promise.all([invoke('get_stats'), invoke('get_data_dir')]);
+    itemCount.value = stats.totalItems;
+    databaseSize.value = stats.totalSize;
+    currentDataDir.value = dataDir;
   } catch (error) {
-    console.error('Failed to get stats:', error);
+    console.error('Failed to load the statistics:', error);
   }
 }
 
-async function loadAccentColor() {
+/** Run one action at a time and show what went wrong. */
+async function run(name, failure, action) {
+  if (busy.value) return;
+  busy.value = name;
   try {
-    const settings = await invoke('get_settings');
-    accentColor.value = settings.accent_color || '#20b2aa';
+    await action();
   } catch (error) {
-    console.error('Failed to load accent color:', error);
+    console.error(`${failure}:`, error);
+    await message(String(error), { title: failure, kind: 'error' });
+  } finally {
+    busy.value = null;
   }
 }
 
-async function reloadAllSettings() {
-  await loadShortcut();
+const changeShortcut = (newShortcut) => run('shortcut', 'The shortcut could not be changed', async () => {
+  try {
+    await invoke('set_shortcut', { shortcut: newShortcut });
+  } finally {
+    await loadSettings();
+  }
+});
+
+const changeOpenAtLogin = (event) => run('login', 'Open at login could not be changed', async () => {
+  const checkbox = event.target;
+  try {
+    openAtLogin.value = await invoke('set_open_at_login', { enabled: checkbox.checked });
+  } finally {
+    checkbox.checked = openAtLogin.value;
+  }
+});
+
+const openAccessibilitySettings = () => run('permission', 'System Settings could not be opened', () =>
+  invoke('open_accessibility_settings')
+);
+
+const openDataDirectory = () => run('open', 'The directory could not be opened', () =>
+  invoke('open_data_dir')
+);
+
+const changeDataDirectory = () => run('directory', 'The directory could not be changed', async () => {
+  const path = await openDialog({ directory: true, title: 'Select Data Directory' });
+  if (!path) return;
+  const moveItems = await ask(
+    `Move your clipboard history to "${path}"?\n\nOtherwise, Clippy uses what is already in that folder and leaves the current history where it is.`,
+    { title: 'Move Data?', kind: 'info', okLabel: 'Move Data', cancelLabel: "Don't Move" }
+  );
+  await invoke('set_data_dir', { path, moveItems });
   await loadStats();
-  await loadAccentColor();
-  await loadLaunchOnLogin();
-}
+});
 
-async function loadLaunchOnLogin() {
-  try {
-    launchOnLogin.value = await isEnabled();
-  } catch (error) {
-    console.error('Failed to check autostart status:', error);
-  }
-}
+const exportItems = () => run('export', 'The export failed', async () => {
+  const date = new Date().toLocaleDateString('sv');
+  const path = await save({
+    title: 'Export Clipboard History',
+    defaultPath: `clipboard-export-${date}.json`,
+    filters: JSON_FILTERS
+  });
+  if (!path) return;
+  await invoke('export_items', { path });
+  await message('Your clipboard history was exported.', { title: 'Export' });
+});
 
-async function onLaunchOnLoginChange(enabled) {
-  try {
-    isUpdatingAutostart.value = true;
-    if (enabled) {
-      await enable();
-    } else {
-      await disable();
-    }
-    launchOnLogin.value = enabled;
-  } catch (error) {
-    console.error('Failed to update autostart:', error);
-    launchOnLogin.value = !enabled;
-  } finally {
-    isUpdatingAutostart.value = false;
-  }
-}
+const importItems = () => run('import', 'The import failed', async () => {
+  const path = await openDialog({ title: 'Import Clipboard History', filters: JSON_FILTERS });
+  if (!path) return;
+  const { imported, errors } = await invoke('import_items', { path });
+  const failed = errors > 0 ? ` ${errors} could not be imported.` : '';
+  await message(`Imported ${imported} items.${failed}`, { title: 'Import' });
+  await loadStats();
+});
 
-function onAccentColorChange(hex) {
-  accentColor.value = hex;
-}
+const deleteAllItems = () => run('delete', 'The history could not be deleted', async () => {
+  const confirmed = await ask(
+    `Delete all ${itemCount.value} clipboard items? This cannot be undone.`,
+    { title: 'Delete Clipboard History', kind: 'warning', okLabel: 'Delete All', cancelLabel: 'Cancel' }
+  );
+  if (!confirmed) return;
+  await invoke('delete_all_items');
+  await loadStats();
+});
 
-async function openDataDirectory() {
-  if (currentDataDir.value) {
-    try {
-      await openPath(currentDataDir.value);
-    } catch (error) {
-      console.error('Failed to open directory:', error);
-    }
-  }
-}
-
-async function changeDataDirectory() {
-  try {
-    const selected = await openDialog({
-      directory: true,
-      multiple: false,
-      title: 'Select Data Directory',
-    });
-
-    if (selected) {
-      const shouldMove = await ask(
-        `Do you want to move your existing data to "${selected}"?\n\nSelect 'Yes' to move existing data.\nSelect 'No' to start fresh or use existing data in that folder.`,
-        {
-          title: 'Move Data?',
-          kind: 'info',
-          okLabel: 'Yes, Move Data',
-          cancelLabel: 'No, Start Fresh'
-        }
-      );
-
-      const mode = shouldMove ? 'move' : 'update';
-      await invoke('set_sidecar_dir', { mode, path: selected });
-      
-      await loadStats();
-    }
-  } catch (error) {
-    console.error('Failed to change directory:', error);
-    alert('Failed to change directory: ' + error);
-  }
-}
-
-async function exportDatabase() {
-  try {
-    isExporting.value = true;
-    
-    const filePath = await save({
-      title: 'Export Clipboard Database',
-      filters: [
-        {
-          name: 'JSON Files',
-          extensions: ['json']
-        }
-      ]
-    });
-
-    if (filePath) {
-      const jsonData = await invoke('db_export_all');
-      await writeFile(filePath, new TextEncoder().encode(jsonData));
-      alert('Database exported successfully!');
-    }
-  } catch (error) {
-    console.error('Failed to export database:', error);
-    alert('Failed to export database: ' + error);
-  } finally {
-    isExporting.value = false;
-  }
-}
-
-async function importDatabase() {
-  try {
-    isImporting.value = true;
-    
-    const filePath = await openDialog({
-      title: 'Import Clipboard Database',
-      filters: [
-        {
-          name: 'JSON Files',
-          extensions: ['json']
-        }
-      ]
-    });
-
-    if (filePath) {
-      const jsonDataBytes = await readFile(filePath);
-      const jsonData = new TextDecoder().decode(jsonDataBytes);
-      const result = await invoke('db_import_all', { jsonData });
-      alert(result);
-      await loadStats();
-    }
-  } catch (error) {
-    console.error('Failed to import database:', error);
-    alert('Failed to import database: ' + error);
-  } finally {
-    isImporting.value = false;
-  }
-}
-
-async function deleteAllData() {
-  try {
-    const confirmed = await ask('Are you sure you want to delete all clipboard items? This action cannot be undone.', {
-      title: 'Confirm Delete All Data',
-      kind: 'warning'
-    });
-    
-    if (confirmed) {
-      isDeleting.value = true;
-      const result = await invoke('db_delete_all');
-      alert(result);
-      await loadStats();
-    }
-  } catch (error) {
-    console.error('Failed to delete all data:', error);
-    alert('Failed to delete data: ' + error);
-  } finally {
-    isDeleting.value = false;
-  }
-}
-
-async function closeSettings() {
-  const window = getCurrentWindow();
-  await window.close();
-}
+const closeSettings = () => getCurrentWindow().close();
 
 function formatBytes(bytes) {
-  if (bytes === 0) return '0 B';
-  
-  const k = 1024;
-  const sizes = ['B', 'KB', 'MB', 'GB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  
-  return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let size = bytes;
+  let unit = 0;
+  while (size >= 1024 && unit < units.length - 1) {
+    size /= 1024;
+    unit++;
+  }
+  return `${unit === 0 ? size : size.toFixed(1)} ${units[unit]}`;
 }
 
-let unlistenFocus = null;
+/** While a shortcut is recorded, the recorder keeps the Escape key to itself. */
+function handleKeyDown(event) {
+  if (event.key === 'Escape') closeSettings();
+}
 
 onMounted(async () => {
+  document.addEventListener('keydown', handleKeyDown);
+  // The permission changes in System Settings, so check again on the way back.
+  window.addEventListener('focus', loadPermission);
+  loadPermission();
+  loadSettings();
+  loadStats();
   appVersion.value = await getVersion();
-  await reloadAllSettings();
-  
-  const currentWindow = getCurrentWindow();
-  unlistenFocus = await currentWindow.onFocusChanged(({ payload: focused }) => {
-    if (focused) {
-      reloadAllSettings();
-    }
-  });
-  
-  document.addEventListener('keyup', async (e) => {
-    if (e.key === 'Escape') {
-      if (isRecordingShortcut.value) return;
-      if (escCancelledRecording) {
-        escCancelledRecording = false;
-        return;
-      }
-      await closeSettings();
-    }
-  });
 });
 
 onUnmounted(() => {
-  if (unlistenFocus) {
-    unlistenFocus();
-  }
+  document.removeEventListener('keydown', handleKeyDown);
+  window.removeEventListener('focus', loadPermission);
 });
+
+useTauriEvent('clipboard-changed', loadStats);
 </script>
 
 <template>
@@ -323,7 +181,7 @@ onUnmounted(() => {
         </div>
       </div>
       <div class="header-actions">
-        <a href="https://github.com/user/clippy" target="_blank" class="icon-button" title="View on GitHub">
+        <a href="https://github.com/explosion-scratch/clippy" target="_blank" class="icon-button" title="View on GitHub">
           <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M12 0c-6.626 0-12 5.373-12 12 0 5.302 3.438 9.8 8.207 11.387.599.111.793-.261.793-.577v-2.234c-3.338.726-4.033-1.416-4.033-1.416-.546-1.387-1.333-1.756-1.333-1.756-1.089-.745.083-.729.083-.729 1.205.084 1.839 1.237 1.839 1.237 1.07 1.834 2.807 1.304 3.492.997.107-.775.418-1.305.762-1.604-2.665-.305-5.467-1.334-5.467-5.931 0-1.311.469-2.381 1.236-3.221-.124-.303-.535-1.524.117-3.176 0 0 1.008-.322 3.301 1.23.957-.266 1.983-.399 3.003-.404 1.02.005 2.047.138 3.006.404 2.291-1.552 3.297-1.23 3.297-1.23.653 1.653.242 2.874.118 3.176.77.84 1.235 1.911 1.235 3.221 0 4.609-2.807 5.624-5.479 5.921.43.372.823 1.102.823 2.222v3.293c0 .319.192.694.801.576 4.765-1.589 8.199-6.086 8.199-11.386 0-6.627-5.373-12-12-12z"/></svg>
         </a>
         <button @click="closeSettings" class="close-button">×</button>
@@ -344,7 +202,7 @@ onUnmounted(() => {
             {{ currentDataDir || 'Loading...' }}
           </a>
         </div>
-        <button @click="changeDataDirectory" class="action-button">Change Directory...</button>
+        <button @click="changeDataDirectory" :disabled="busy !== null" class="action-button">Change Directory...</button>
       </div>
 
       <div class="section">
@@ -354,8 +212,7 @@ onUnmounted(() => {
         <ShortcutRecorder 
           v-model="shortcut"
           compact
-          @change="onShortcutChange"
-          @recording="(val) => { if (!val && isRecordingShortcut) escCancelledRecording = true; isRecordingShortcut = val; }"
+          @change="changeShortcut"
         />
       </div>
 
@@ -363,22 +220,19 @@ onUnmounted(() => {
         <h2>Appearance</h2>
         <p class="section-description">Choose an accent color for the interface.</p>
         
-        <AccentColorPicker 
-          v-model="accentColor"
-          @change="onAccentColorChange"
-        />
+        <AccentColorPicker v-model="accentColor" />
       </div>
 
       <div class="section">
         <h2>Startup</h2>
         <div class="setting-row">
-          <label class="setting-label">Open on Login</label>
+          <label class="setting-label">Open at Login</label>
           <label class="toggle">
             <input 
               type="checkbox" 
-              :checked="launchOnLogin"
-              :disabled="isUpdatingAutostart"
-              @change="onLaunchOnLoginChange($event.target.checked)"
+              :checked="openAtLogin"
+              :disabled="busy !== null"
+              @change="changeOpenAtLogin"
             />
             <span class="toggle-slider"></span>
           </label>
@@ -387,35 +241,54 @@ onUnmounted(() => {
       </div>
 
       <div class="section">
-        <h2>Database Management</h2>
+        <h2>Permissions</h2>
+        <div class="setting-row">
+          <span class="setting-label">Accessibility</span>
+          <span v-if="canPaste !== null" class="permission-status" :class="{ allowed: canPaste }">
+            {{ canPaste ? 'Allowed' : 'Not allowed' }}
+          </span>
+        </div>
+        <p class="setting-hint">Lets Clippy paste into other apps.</p>
+        <button
+          v-if="canPaste === false"
+          @click="openAccessibilitySettings"
+          :disabled="busy !== null"
+          class="action-button permission-button"
+        >
+          Open System Settings...
+        </button>
+      </div>
+
+      <div class="section">
+        <h2>Clipboard History</h2>
         <div class="stats">
-          <p>Total clipboard items: <strong>{{ itemCount }}</strong></p>
-          <p>Database size: <strong>{{ formatBytes(databaseSize) }}</strong></p>
+          <p>Items: <strong>{{ itemCount.toLocaleString() }}</strong></p>
+          <p>Size: <strong>{{ formatBytes(databaseSize) }}</strong></p>
         </div>
         
         <div class="actions">
           <button 
-            @click="exportDatabase" 
-            :disabled="isExporting || itemCount === 0"
+            @click="exportItems" 
+            :disabled="busy !== null || itemCount === 0"
             class="action-button export"
           >
-            {{ isExporting ? 'Exporting...' : 'Export Database' }}
+            {{ busy === 'export' ? 'Exporting...' : 'Export History' }}
           </button>
           
           <button 
-            @click="importDatabase" 
-            :disabled="isImporting"
+            @click="importItems" 
+            :disabled="busy !== null"
             class="action-button import"
           >
-            {{ isImporting ? 'Importing...' : 'Import Database' }}
+            {{ busy === 'import' ? 'Importing...' : 'Import History' }}
           </button>
           
           <button 
-            @click="deleteAllData" 
-            :disabled="isDeleting || itemCount === 0"
+            @click="deleteAllItems" 
+            :disabled="busy !== null || itemCount === 0"
             class="action-button delete"
           >
-            {{ isDeleting ? 'Deleting...' : 'Delete All Data' }}
+            {{ busy === 'delete' ? 'Deleting...' : 'Delete All Items' }}
           </button>
         </div>
       </div>
@@ -593,55 +466,6 @@ onUnmounted(() => {
         color: var(--text-secondary);
       }
       
-      .shortcut-config {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-      }
-      
-      .shortcut-display {
-        flex: 1;
-        background: rgba(0, 0, 0, 0.04);
-        border: 1px solid var(--settings-border-color);
-        border-radius: 4px;
-        padding: 6px 12px;
-        text-align: center;
-        cursor: pointer;
-        transition: all 0.2s;
-        
-        &:hover {
-          background: rgba(0, 0, 0, 0.06);
-        }
-        
-        &.recording {
-          background: rgba(32, 178, 170, 0.1);
-          border-color: var(--accent);
-          box-shadow: 0 0 0 1px rgba(32, 178, 170, 0.2);
-        }
-        
-        .shortcut-keys {
-          font-size: 14px;
-          font-weight: 500;
-          letter-spacing: 1px;
-          color: var(--text-primary);
-        }
-        
-        .recording-hint {
-          font-size: 10px;
-          color: var(--accent);
-        }
-      }
-      
-      .action-button.cancel {
-        background: rgba(255, 59, 48, 0.1);
-        color: #FF3B30;
-        border-color: rgba(255, 59, 48, 0.2);
-        
-        &:hover {
-          background: rgba(255, 59, 48, 0.15);
-        }
-      }
-      
       .action-button {
         padding: 6px 12px;
         border: none;
@@ -717,6 +541,20 @@ onUnmounted(() => {
         color: var(--text-primary);
       }
       
+      .permission-status {
+        font-size: 11px;
+        font-weight: 600;
+        color: var(--text-secondary);
+
+        &.allowed {
+          color: var(--accent);
+        }
+      }
+
+      .permission-button {
+        margin-top: 8px;
+      }
+
       .setting-hint {
         margin: 0 !important;
         font-size: 10px !important;

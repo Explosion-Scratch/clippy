@@ -1,96 +1,63 @@
 <script setup>
 import { ref, onMounted } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
+import { getCurrentWindow } from '@tauri-apps/api/window';
+import { DEFAULT_ACCENT } from '../utils/accent';
 import ShortcutRecorder from './ShortcutRecorder.vue';
 import AccentColorPicker from './AccentColorPicker.vue';
 
 const shortcut = ref('Control+P');
-const accentColor = ref('#20b2aa');
+const accentColor = ref(DEFAULT_ACCENT);
+const openAtLogin = ref(false);
 const addToPath = ref(false);
 const pathResult = ref('');
+const errorMessage = ref('');
 const isLoading = ref(false);
 
-function hexToRgba(hex, alpha) {
-  const r = parseInt(hex.slice(1, 3), 16);
-  const g = parseInt(hex.slice(3, 5), 16);
-  const b = parseInt(hex.slice(5, 7), 16);
-  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
-}
-
-function applyAccentColor(hex) {
-  document.documentElement.style.setProperty('--accent', hex);
-  document.documentElement.style.setProperty('--accent-transparent', hexToRgba(hex, 0.25));
-}
-
-async function loadSettings() {
+async function installCli() {
+  if (!addToPath.value || pathResult.value) return;
   try {
-    const settings = await invoke('get_settings');
-    if (settings.shortcut) {
-      shortcut.value = settings.shortcut;
-    }
-    if (settings.accent_color) {
-      accentColor.value = settings.accent_color;
-      applyAccentColor(settings.accent_color);
-    }
+    pathResult.value = await invoke('add_cli_to_path');
   } catch (error) {
-    console.error('Failed to load settings:', error);
-  }
-}
-
-async function handleAddToPath() {
-  if (!addToPath.value) return;
-  
-  try {
-    const result = await invoke('add_cli_to_path');
-    pathResult.value = result;
-  } catch (error) {
-    pathResult.value = `Error: ${error}`;
+    addToPath.value = false;
+    errorMessage.value = `The command line tool could not be installed: ${error}`;
   }
 }
 
 async function completeSetup() {
   isLoading.value = true;
-  
+  errorMessage.value = '';
   try {
-    if (addToPath.value && !pathResult.value) {
-      await handleAddToPath();
-    }
-    
-    const existingSettings = await invoke('get_settings').catch(() => ({}));
-    
-    await invoke('set_settings', {
-      settings: {
-        ...existingSettings,
-        shortcut: shortcut.value,
-        accent_color: accentColor.value,
-        first_run_complete: true,
-        welcome_shown: true,
-        cli_in_path: addToPath.value
-      }
-    });
-    
-    await invoke('unregister_main_shortcut').catch(() => {});
-    await invoke('register_main_shortcut');
-    
-    const { getCurrentWindow } = await import('@tauri-apps/api/window');
-    const welcomeWindow = getCurrentWindow();
-    await welcomeWindow.close();
+    await invoke('set_open_at_login', { enabled: openAtLogin.value });
+    await invoke('complete_welcome', { shortcut: shortcut.value });
+    await getCurrentWindow().close();
   } catch (error) {
-    console.error('Failed to complete setup:', error);
+    console.error('Failed to complete the setup:', error);
+    errorMessage.value = String(error);
     isLoading.value = false;
   }
 }
 
-function onShortcutChange(newShortcut) {
-  shortcut.value = newShortcut;
+/** Use the new shortcut right away, so it can be tried out. */
+async function saveShortcut(newShortcut) {
+  errorMessage.value = '';
+  try {
+    await invoke('set_shortcut', { shortcut: newShortcut });
+  } catch (error) {
+    errorMessage.value = String(error);
+    shortcut.value = (await invoke('get_settings')).shortcut;
+  }
 }
 
-function onAccentColorChange(hex) {
-  accentColor.value = hex;
-}
-
-onMounted(() => {
-  loadSettings();
+onMounted(async () => {
+  try {
+    const settings = await invoke('get_settings');
+    shortcut.value = settings.shortcut;
+    accentColor.value = settings.accent_color;
+    openAtLogin.value = await invoke('is_open_at_login');
+  } catch (error) {
+    console.error('Failed to load the settings:', error);
+  }
 });
 </script>
 
@@ -109,7 +76,7 @@ onMounted(() => {
         
         <ShortcutRecorder 
           v-model="shortcut"
-          @change="onShortcutChange"
+          @change="saveShortcut"
         />
       </div>
 
@@ -118,8 +85,7 @@ onMounted(() => {
         <p class="description">Add <code>get_clipboard</code> to your PATH for terminal access.</p>
         
         <label class="checkbox-label">
-          <input type="checkbox" v-model="addToPath" />
-          <span class="checkmark"></span>
+          <input type="checkbox" v-model="addToPath" @change="installCli" />
           <span>Install CLI to ~/.local/bin</span>
         </label>
         
@@ -130,13 +96,16 @@ onMounted(() => {
         <h2>Accent Color</h2>
         <p class="description">Choose a color to personalize the interface.</p>
         
-        <AccentColorPicker 
-          v-model="accentColor"
-          @change="onAccentColorChange"
-        />
+        <AccentColorPicker v-model="accentColor" />
       </div>
 
+      <label class="checkbox-label">
+        <input type="checkbox" v-model="openAtLogin" />
+        <span>Open Clippy when I log in</span>
+      </label>
+
       <div class="actions">
+        <p v-if="errorMessage" class="error-message">{{ errorMessage }}</p>
         <button 
           class="primary-btn"
           :disabled="isLoading"
@@ -283,6 +252,12 @@ onMounted(() => {
 
 .actions {
   margin-top: 20px;
+}
+
+.error-message {
+  margin: 0 0 10px;
+  font-size: 11px;
+  color: #ff3b30;
 }
 
 .primary-btn {

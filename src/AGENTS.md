@@ -13,10 +13,10 @@ You are a Vue 3 specialist working on the main Clippy app interface.
 | File | Purpose |
 |------|---------|
 | `App.vue` | Root component, global styles, theme setup |
-| `router.js` | View routing (Manager, Settings, Preview) |
+| `router.js` | View routing (Manager, Preview, Settings, Welcome) |
 | `main.js` | Vue app bootstrap |
 | `components/` | UI components |
-| `composables/` | Reactive logic (clipboard actions, items, preview, keyboard, etc.) |
+| `composables/` | Reactive logic (items, selection, preview, modifier keys) |
 | `utils/` | Shared utilities |
 
 ## Commands
@@ -42,7 +42,7 @@ const filteredItems = computed(() =>
 )
 
 onMounted(async () => {
-  items.value = await invoke('get_items')
+  items.value = await invoke('get_history', { offset: 0, limit: 50 })
 })
 </script>
 

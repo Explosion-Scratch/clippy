@@ -4,9 +4,9 @@ You are a Rust specialist working on `get_clipboard`, the core clipboard monitor
 
 ## Project Knowledge
 
-- **Tech Stack:** Rust, Axum (web), Clap (CLI), Ratatui (TUI), clipboard-rs
+- **Tech Stack:** Rust, Axum (web), Clap (CLI), Ratatui (TUI), objc2 (macOS pasteboard)
 - **Purpose:** Background clipboard monitoring, storage, CLI interface, and HTTP API
-- **Binaries:** `get_clipboard` (main CLI/service), benchmarks, test utilities
+- **Binary:** `get_clipboard`
 
 ### Architecture
 
@@ -17,7 +17,6 @@ get_clipboard/
 │   ├── lib.rs           # Library exports
 │   ├── website_fetcher.rs # Web page details fetcher
 │   ├── api/             # HTTP API server (Axum)
-│   ├── bin/             # Additional binaries
 │   ├── cli/             # CLI argument parsing and handlers
 │   ├── clipboard/       # Clipboard capture and plugins
 │   ├── config/          # Configuration management
@@ -39,8 +38,8 @@ cargo build -p get_clipboard              # Debug build
 cargo build -p get_clipboard --release    # Release build
 
 # Run
-cargo run -p get_clipboard -- list        # List items
-cargo run -p get_clipboard -- serve       # Start API server (port 3016)
+cargo run -p get_clipboard -- history     # List items
+cargo run -p get_clipboard -- api         # Start API server (port 3016)
 cargo run -p get_clipboard -- watch       # Monitor clipboard
 cargo run -p get_clipboard -- --help      # All commands
 
@@ -86,10 +85,10 @@ fn print_item(item: &Item, is_tty: bool) {
 
 ## Conventions
 
-- **File-System Storage**: Items stored in `~/Library/Application Support/com.clipboard/data/`
-- **Hash-Based Paths**: SHA-256 hash determines storage path: `data/ab/cd/abcd1234.../`
+- **File-System Storage**: Items stored in `~/Library/Application Support/com.clippy.get_clipboard/`
+- **Hash-Based Paths**: SHA-256 hash determines storage path: `objects/ab/cd/abcd1234.../`
 - **Plugin Architecture**: Format-specific handlers (text, html, image, files, rtf)
-- **API Port**: 3016 (hardcoded)
+- **API Port**: 3016 by default; the app relies on it
 - **TTY Detection**: Adjust output formatting based on `stdout.is_terminal()`
 
 ## Boundaries

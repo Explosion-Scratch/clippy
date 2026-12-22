@@ -1,208 +1,89 @@
-use tauri::Emitter;
-use tauri::Manager;
-use window_vibrancy::{apply_vibrancy, NSVisualEffectMaterial};
+//! The floating preview next to the main window.
 
-use crate::api;
+use crate::{api, visibility};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WebviewWindow};
+use tauri_plugin_opener::OpenerExt;
+
+const GAP: i32 = 10;
+
+fn window(app: &AppHandle, label: &str) -> Result<WebviewWindow, String> {
+    app.get_webview_window(label)
+        .ok_or_else(|| format!("The {label} window does not exist"))
+}
 
 #[tauri::command]
-pub fn preview_item(app: tauri::AppHandle, id: String) -> Result<(), String> {
-    let preview_window = app
-        .get_webview_window("preview")
-        .ok_or("Failed to get preview window")?;
+pub fn preview_item(app: AppHandle, id: String) -> Result<(), String> {
+    let main = window(&app, "main")?;
+    let preview = window(&app, "preview")?;
+    if !main.is_visible().unwrap_or(false) {
+        return preview.hide().map_err(|e| e.to_string());
+    }
 
-    let main_window = app
-        .get_webview_window("main")
-        .ok_or("Failed to get main window")?;
+    app.emit_to("preview", "preview-item", id)
+        .map_err(|e| format!("Failed to send the item to the preview: {e}"))?;
+    if !preview.is_visible().unwrap_or(false) {
+        // It must not take the keyboard focus from the main window.
+        preview.set_focusable(false).map_err(|e| e.to_string())?;
+        preview
+            .show()
+            .map_err(|e| format!("Failed to show the preview: {e}"))?;
+    }
+    position_next_to(&main, &preview).map_err(|e| format!("Failed to move the preview: {e}"))
+}
 
-    let is_visible = main_window
-        .is_visible()
-        .map_err(|e| format!("Failed to check main window visibility: {}", e))?;
-    println!("is_visible: {}", is_visible);
-    if !is_visible {
-        let _ = preview_window.hide();
+/// Right of the main window, or left of it if the screen ends there.
+fn position_next_to(main: &WebviewWindow, preview: &WebviewWindow) -> tauri::Result<()> {
+    let position = main.outer_position()?;
+    let width = preview.outer_size()?.width as i32;
+    let right = position.x + main.outer_size()?.width as i32 + GAP;
+    let left = position.x - width - GAP;
+    let x = match main.current_monitor()? {
+        Some(monitor) => {
+            let start = monitor.position().x;
+            let end = start + monitor.size().width as i32;
+            if right + width > end && left >= start {
+                left
+            } else {
+                right
+            }
+        }
+        None => right,
+    };
+    let target = PhysicalPosition::new(x, position.y);
+    if preview.outer_position()? != target {
+        preview.set_position(target)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn hide_preview(app: AppHandle) -> Result<(), String> {
+    window(&app, "preview")?.hide().map_err(|e| e.to_string())
+}
+
+/// Called when the text of an item is being edited, or no longer is.
+#[tauri::command]
+pub fn set_editing(app: AppHandle, window: WebviewWindow, editing: bool) -> Result<(), String> {
+    visibility::set_editing(&app, editing);
+    if window.label() != "preview" {
         return Ok(());
     }
-
-    let main_pos = main_window
-        .outer_position()
-        .map_err(|e| format!("Failed to get main window position: {}", e))?;
-    let main_size = main_window
-        .outer_size()
-        .map_err(|e: tauri::Error| format!("Failed to get main window size: {}", e))?;
-
-    println!("main_size.width: {}", main_size.width);
-    println!("Previewing item: {}", id);
-
-    let gap = 10;
-    let preview_x = main_pos.x + main_size.width as i32 + gap;
-    let preview_y = main_pos.y;
-
-    preview_window
-        .set_position(tauri::Position::Physical(tauri::PhysicalPosition {
-            x: preview_x,
-            y: preview_y,
-        }))
-        .map_err(|e| format!("Failed to set preview position: {}", e))?;
-
-    preview_window
-        .set_focusable(false)
-        .map_err(|e| format!("Failed to set focusable: {}", e))?;
-
-    preview_window
-        .show()
-        .map_err(|e| format!("Failed to show preview window: {}", e))?;
-
-    #[cfg(target_os = "macos")]
-    {
-        let app_clone = app.clone();
-        let _ = app.run_on_main_thread(move || {
-            if let Some(preview_window) = app_clone.get_webview_window("preview") {
-                let _ = apply_vibrancy(
-                    &preview_window,
-                    NSVisualEffectMaterial::HudWindow,
-                    None,
-                    None,
-                );
-            }
-        });
-    }
-
-    println!("Showing preview for item: {}", id);
-
-    preview_window
-        .emit("preview-item", id)
-        .map_err(|e| format!("Failed to emit preview event: {}", e))?;
-
-    println!("Emitted preview-item event");
-
-    Ok(())
-}
-
-#[tauri::command]
-pub fn hide_preview(app: tauri::AppHandle) -> Result<(), String> {
-    if let Some(preview_window) = app.get_webview_window("preview") {
-        preview_window
-            .hide()
-            .map_err(|e| format!("Failed to hide preview window: {}", e))?;
-    }
-    Ok(())
-}
-
-#[tauri::command]
-pub fn focus_preview(app: tauri::AppHandle) -> Result<(), String> {
-    println!("[focus_preview] Called");
-    if let Some(preview_window) = app.get_webview_window("preview") {
-        println!("[focus_preview] Got preview window, setting focusable");
-        preview_window
-            .set_focusable(true)
-            .map_err(|e| format!("Failed to set focusable: {}", e))?;
-        println!("[focus_preview] Focusable set, now focusing");
-        preview_window
-            .set_focus()
-            .map_err(|e| format!("Failed to focus preview window: {}", e))?;
-        println!("[focus_preview] Focus set successfully");
-    } else {
-        println!("[focus_preview] No preview window found");
-    }
-    Ok(())
-}
-
-#[tauri::command]
-pub fn is_preview_visible(app: tauri::AppHandle) -> Result<bool, String> {
-    if let Some(preview_window) = app.get_webview_window("preview") {
-        preview_window
-            .is_visible()
-            .map_err(|e| format!("Failed to check preview visibility: {}", e))
-    } else {
-        Ok(false)
-    }
-}
-
-#[tauri::command]
-pub async fn get_preview_content(id: String) -> Result<serde_json::Value, String> {
-    let url = api::item_preview_url(&id, false);
-    let client = reqwest::Client::new();
-
-    let response = client
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to fetch preview: {}", e))?;
-
-    if !response.status().is_success() {
-        return Err(format!("HTTP error: {}", response.status()));
-    }
-
-    let json = response
-        .json::<serde_json::Value>()
-        .await
-        .map_err(|e| format!("Failed to parse JSON: {}", e))?;
-
-    Ok(json)
-}
-
-#[tauri::command]
-pub async fn get_item_data(id: String) -> Result<serde_json::Value, String> {
-    let url = api::item_data_url(&id);
-    let client = reqwest::Client::new();
-
-    let response = client
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to fetch item data: {}", e))?;
-
-    println!("get_item_data response status: {}", response.status());
-
-    if !response.status().is_success() {
-        return Err(format!("HTTP error: {}", response.status()));
-    }
-
-    let json = response
-        .json::<serde_json::Value>()
-        .await
-        .map_err(|e| format!("Failed to parse JSON: {}", e))?;
-
-    Ok(json)
-}
-
-#[tauri::command]
-pub async fn get_item_text(id: String) -> Result<serde_json::Value, String> {
-    let url = api::item_text_url(&id);
-    let client = reqwest::Client::new();
-
-    let response = client
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to fetch item text: {}", e))?;
-
-    if !response.status().is_success() {
-        return Err(format!("HTTP error: {}", response.status()));
-    }
-
-    let json = response
-        .json::<serde_json::Value>()
-        .await
-        .map_err(|e| format!("Failed to parse JSON: {}", e))?;
-
-    Ok(json)
-}
-
-#[tauri::command]
-pub fn open_in_dashboard(app: tauri::AppHandle, id: String) -> Result<(), String> {
-    use tauri_plugin_opener::OpenerExt;
-
-    let url = api::dashboard_item_url(&id);
-    app.opener()
-        .open_url(&url, None::<&str>)
-        .map_err(|e| format!("Failed to open URL: {}", e))?;
-
-    if let Some(window) = app.get_webview_window("preview") {
+    window.set_focusable(editing).map_err(|e| e.to_string())?;
+    let target = if editing {
         window
-            .hide()
-            .map_err(|e| format!("Failed to hide preview window: {}", e))?;
+    } else {
+        self::window(&app, "main")?
+    };
+    if target.is_visible().unwrap_or(false) {
+        target.set_focus().map_err(|e| e.to_string())?;
     }
-
     Ok(())
+}
+
+#[tauri::command]
+pub fn open_in_dashboard(app: AppHandle, id: String) -> Result<(), String> {
+    visibility::hide(&app)?;
+    app.opener()
+        .open_url(api::dashboard_url(Some(&id)), None::<&str>)
+        .map_err(|e| format!("Failed to open the dashboard: {e}"))
 }

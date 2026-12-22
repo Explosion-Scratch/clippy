@@ -16,7 +16,7 @@ You are a Vue 3 specialist working on the dashboard's source code.
 | `style.css` | Global Tailwind imports |
 | `components/` | UI components |
 | `composables/` | Reactive logic |
-| `assets/` | Static resources |
+| `utils/` | API requests and formatting |
 
 ## Code Style
 

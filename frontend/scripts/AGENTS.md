@@ -44,7 +44,7 @@ interface CliExample {
 function generateExamples(): CliExample[] {
   return [
     {
-      command: 'get_clipboard list',
+      command: 'get_clipboard history',
       output: [
         '  1 │ Hello, world!',
         '  2 │ https://example.com',

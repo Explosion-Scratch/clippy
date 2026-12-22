@@ -1,383 +1,195 @@
-use crate::data::SearchIndex;
-use crate::data::store::{
-    HistoryItem, copy_by_selector, delete_entry, load_history_items, load_index, load_item_preview,
-    preview_snippet, refresh_index, stream_history_items,
-};
-use crate::search::SearchOptions;
+use crate::data::store::{copy_item, delete_entry, load_history_items, load_item_preview};
+use crate::search::{SearchOptions, parse_search_query};
 use crate::tui::state::{AppState, PreviewState};
 use crate::tui::view::draw_frame;
-use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
+use crate::util::cancel::CancelFlag;
+use crate::util::text::clip_chars;
+use anyhow::{Context, Result};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::execute;
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
-use crossterm::{ExecutableCommand, execute};
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
 use std::io::{Stdout, stdout};
-use std::sync::Arc;
 use std::time::Duration;
 
 const PAGE_SIZE: usize = 100;
-const SEARCH_DEBOUNCE_MS: u64 = 160;
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(80);
+const PAGE_STEP: usize = 10;
+
+/// Restores the terminal however the TUI ends, including on errors.
+struct TerminalGuard;
+
+impl TerminalGuard {
+    fn enter() -> Result<Self> {
+        terminal::enable_raw_mode().context("The interactive mode needs a terminal")?;
+        let guard = TerminalGuard;
+        execute!(stdout(), EnterAlternateScreen)?;
+        Ok(guard)
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = execute!(stdout(), LeaveAlternateScreen);
+        let _ = terminal::disable_raw_mode();
+    }
+}
+
+enum Outcome {
+    Continue,
+    Exit(Option<String>),
+}
 
 pub fn start(query: Option<String>) -> Result<()> {
-    let mut stdout = stdout();
-    let mut terminal = setup_terminal(&mut stdout)?;
-    let mut state = AppState::new(Vec::new());
-    if let Some(q) = query {
-        state.filter = q.clone();
-        state.sticky_query = Some(q);
+    let message = {
+        let _guard = TerminalGuard::enter()?;
+        let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
+        let mut state = AppState::new(query.unwrap_or_default());
+        run(&mut terminal, &mut state)?
+    };
+    if let Some(message) = message {
+        eprintln!("{message}");
     }
-    state.loading = true;
-    terminal.draw(|frame| draw_frame(frame, &state))?;
-    refresh_index()?;
-    let mut index = load_index()?;
-    let _ = rebuild_items_streaming(&mut terminal, &mut state, &index)?;
-    ensure_preview(&mut state)?;
-    terminal.draw(|frame| draw_frame(frame, &state))?;
-    event_loop(&mut terminal, &mut state, &mut index)?;
-    drop(terminal);
-    teardown_terminal(&mut stdout)
-}
-
-fn setup_terminal(
-    stdout: &mut Stdout,
-) -> Result<ratatui::Terminal<ratatui::backend::CrosstermBackend<&mut Stdout>>> {
-    execute!(stdout, EnterAlternateScreen)?;
-    terminal::enable_raw_mode()?;
-    Ok(ratatui::Terminal::new(
-        ratatui::backend::CrosstermBackend::new(stdout),
-    )?)
-}
-
-fn teardown_terminal(stdout: &mut Stdout) -> Result<()> {
-    terminal::disable_raw_mode()?;
-    stdout.execute(LeaveAlternateScreen)?;
     Ok(())
 }
 
-fn rebuild_items(state: &mut AppState, index: &mut Arc<SearchIndex>) -> Result<()> {
-    *index = load_index()?;
-    let (items, has_more) = fetch_page(index, state, 0)?;
-    state.set_items(items, has_more);
-    Ok(())
-}
-
-fn rebuild_items_streaming(
-    terminal: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<&mut Stdout>>,
+fn run(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     state: &mut AppState,
-    index: &SearchIndex,
-) -> Result<bool> {
-    state.items.clear();
-    state.selected = 0;
-    state.invalidate_preview();
-    
-    let mut options = SearchOptions::default();
-    options.limit = Some(PAGE_SIZE);
-    if !state.filter.is_empty() {
-        options.query = Some(state.filter.clone());
-    }
-    
-    let mut count = 0;
-    let mut interrupted = false;
-    
-    stream_history_items(index, &options, |item| {
-        state.items.push(item.clone());
-        count += 1;
-        
-        if count == 1 || count % 5 == 0 {
-            terminal.draw(|frame| draw_frame(frame, state))?;
+) -> Result<Option<String>> {
+    terminal.draw(|frame| draw_frame(frame, state))?;
+    loop {
+        if state.should_reload(SEARCH_DEBOUNCE) {
+            reload(state)?;
         }
-        
-        if event::poll(Duration::from_millis(0))? {
-            match event::read()? {
-                Event::Key(KeyEvent { code, modifiers, .. }) => match code {
-                    KeyCode::Char(ch) if !modifiers.contains(KeyModifiers::CONTROL) => {
-                        state.handle_char(ch);
-                        interrupted = true;
-                        return Ok(false);
-                    }
-                    KeyCode::Backspace => {
-                        state.backspace();
-                        interrupted = true;
-                        return Ok(false);
-                    }
-                    KeyCode::Down => {
-                        state.next();
-                        terminal.draw(|frame| draw_frame(frame, state))?;
-                    }
-                    KeyCode::Up => {
-                        state.previous();
-                        terminal.draw(|frame| draw_frame(frame, state))?;
-                    }
-                    KeyCode::Esc => {
-                        if let Some(original) = &state.sticky_query {
-                            state.filter = original.clone();
-                        } else {
-                            state.filter.clear();
-                        }
-                        state.selected = 0;
-                        state.invalidate_preview();
-                        state.query = state.filter.clone();
-                        state.mark_filter_dirty();
-                        interrupted = true;
-                        return Ok(false);
-                    }
-                    _ => {}
-                },
-                _ => {}
+        ensure_preview(state);
+        terminal.draw(|frame| draw_frame(frame, state))?;
+
+        // Only wake up early while a search is about to start.
+        let timeout = if state.is_reload_pending() {
+            SEARCH_DEBOUNCE
+        } else {
+            Duration::from_secs(3_600)
+        };
+        if !event::poll(timeout)? {
+            continue;
+        }
+        if let Event::Key(key) = event::read()?
+            && key.kind != KeyEventKind::Release
+            && let Outcome::Exit(message) = handle_key(state, key)?
+        {
+            return Ok(message);
+        }
+    }
+}
+
+fn handle_key(state: &mut AppState, key: KeyEvent) -> Result<Outcome> {
+    let control = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    state.status = None;
+    match key.code {
+        KeyCode::Esc => return Ok(Outcome::Exit(None)),
+        KeyCode::Char('c' | 'd') if control => return Ok(Outcome::Exit(None)),
+        KeyCode::Char('u') if control => state.set_filter(String::new()),
+        KeyCode::Char('n') if control => select_next(state, 1)?,
+        KeyCode::Char('p') if control => state.previous(1),
+        KeyCode::Enter => {
+            // What is on screen may not match what was just typed.
+            if state.is_reload_pending() {
+                reload(state)?;
+            }
+            let Some(item) = state.selected_item() else {
+                return Ok(Outcome::Continue);
+            };
+            let message = format!("Copied {}", clip_chars(item.summary(), 70));
+            copy_item(&item.metadata.hash)?;
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
+            {
+                return Ok(Outcome::Exit(Some(message)));
+            }
+            state.status = Some(message);
+        }
+        KeyCode::Backspace | KeyCode::Delete if alt => {
+            if let Some(item) = state.selected_item() {
+                delete_entry(&item.metadata.hash)?;
+                state.remove_selected();
+                state.status = Some("Deleted item".into());
             }
         }
-        
-        Ok(true)
-    })?;
-    
-    state.has_more = count >= PAGE_SIZE;
-    state.loading = false;
-    if !interrupted {
-        state.pending_reload = false;
-        state.last_filter_change = None;
+        KeyCode::Backspace => {
+            let mut filter = state.filter.clone();
+            if filter.pop().is_some() {
+                state.set_filter(filter);
+            }
+        }
+        KeyCode::Down => select_next(state, 1)?,
+        KeyCode::Up => state.previous(1),
+        KeyCode::PageDown => select_next(state, PAGE_STEP)?,
+        KeyCode::PageUp => state.previous(PAGE_STEP),
+        KeyCode::Home => state.previous(usize::MAX),
+        KeyCode::Char(character) if !control && !alt => {
+            state.set_filter(format!("{}{character}", state.filter));
+        }
+        _ => {}
     }
-    state.query = state.filter.clone();
-    
-    Ok(interrupted)
+    Ok(Outcome::Continue)
 }
 
-fn fetch_page(
-    index: &SearchIndex,
+fn select_next(state: &mut AppState, step: usize) -> Result<()> {
+    if state.has_more && state.selected + step >= state.items.len() {
+        let (items, has_more) = load_page(state, state.items.len())?;
+        state.append(items, has_more);
+    }
+    state.next(step);
+    Ok(())
+}
+
+fn reload(state: &mut AppState) -> Result<()> {
+    match load_page(state, 0) {
+        Ok((items, has_more)) => state.replace(items, has_more),
+        // Half-typed patterns are not a reason to leave.
+        Err(error) if error.is::<regex::Error>() => {
+            state.replace(Vec::new(), false);
+            state.status = Some(format!("{error:#}"));
+        }
+        Err(error) => return Err(error),
+    }
+    Ok(())
+}
+
+fn load_page(
     state: &AppState,
     offset: usize,
-) -> Result<(Vec<HistoryItem>, bool)> {
-    let mut options = SearchOptions::default();
-    options.limit = Some(PAGE_SIZE);
-    options.offset = offset;
-    if !state.filter.is_empty() {
-        options.query = Some(state.filter.clone());
-    }
-    load_history_items(index, &options)
+) -> Result<(Vec<crate::data::store::HistoryItem>, bool)> {
+    let (query, regex, filter) = parse_search_query(state.filter.trim(), false);
+    let options = SearchOptions {
+        query: Some(query),
+        regex,
+        filter,
+        offset,
+        limit: Some(PAGE_SIZE),
+        ..Default::default()
+    };
+    load_history_items(&options, &CancelFlag::default())
 }
 
-fn maybe_load_more(
-    terminal: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<&mut Stdout>>,
-    state: &mut AppState,
-    index: &SearchIndex,
-) -> Result<bool> {
-    if !state.has_more {
-        return Ok(false);
-    }
-    let offset = state.items.len();
-    if offset == 0 {
-        return Ok(false);
-    }
-    state.loading = true;
-    
-    let mut options = SearchOptions::default();
-    options.limit = Some(PAGE_SIZE);
-    options.offset = offset;
-    if !state.filter.is_empty() {
-        options.query = Some(state.filter.clone());
-    }
-    
-    let mut count = 0;
-    let mut interrupted = false;
-    
-    stream_history_items(index, &options, |item| {
-        let exists = state.items.iter().any(|existing| existing.metadata.hash == item.metadata.hash);
-        if !exists {
-            state.items.push(item.clone());
-        }
-        count += 1;
-        
-        if count % 5 == 0 {
-            terminal.draw(|frame| draw_frame(frame, state))?;
-        }
-        
-        if event::poll(Duration::from_millis(0))? {
-            match event::read()? {
-                Event::Key(KeyEvent { code, modifiers, .. }) => match code {
-                    KeyCode::Char(ch) if !modifiers.contains(KeyModifiers::CONTROL) => {
-                        state.handle_char(ch);
-                        interrupted = true;
-                        return Ok(false);
-                    }
-                    KeyCode::Backspace => {
-                        state.backspace();
-                        interrupted = true;
-                        return Ok(false);
-                    }
-                    KeyCode::Down => {
-                        state.next();
-                        terminal.draw(|frame| draw_frame(frame, state))?;
-                    }
-                    KeyCode::Up => {
-                        state.previous();
-                        terminal.draw(|frame| draw_frame(frame, state))?;
-                    }
-                    KeyCode::Esc => {
-                        if let Some(original) = &state.sticky_query {
-                            state.filter = original.clone();
-                        } else {
-                            state.filter.clear();
-                        }
-                        state.selected = 0;
-                        state.invalidate_preview();
-                        state.query = state.filter.clone();
-                        state.mark_filter_dirty();
-                        interrupted = true;
-                        return Ok(false);
-                    }
-                    _ => {}
-                },
-                _ => {}
-            }
-        }
-        
-        Ok(true)
-    })?;
-    
-    state.has_more = count >= PAGE_SIZE;
-    state.loading = false;
-    
-    Ok(interrupted)
-}
-
-fn ensure_preview(state: &mut AppState) -> Result<()> {
-    if let Some(item) = state.selected_item() {
-        let needs_refresh = match state.preview.as_ref() {
-            Some(existing) => existing.hash != item.metadata.hash,
-            None => true,
-        };
-        if needs_refresh {
-            let preview = load_item_preview(&item.metadata)?;
-            state.preview = Some(PreviewState {
-                hash: item.metadata.hash.clone(),
-                content: preview,
-            });
-        }
-    } else {
+fn ensure_preview(state: &mut AppState) {
+    let Some(item) = state.selected_item() else {
         state.preview = None;
+        return;
+    };
+    let hash = item.metadata.hash.clone();
+    if state
+        .preview
+        .as_ref()
+        .is_some_and(|preview| preview.hash == hash)
+    {
+        return;
     }
-    Ok(())
-}
-
-fn preview_text_for_state(
-    state: &AppState,
-    metadata: &crate::data::model::EntryMetadata,
-) -> String {
-    if let Some(preview) = state.preview.as_ref() {
-        preview_snippet(&preview.content, metadata)
-    } else {
-        metadata
-            .summary
-            .clone()
-            .unwrap_or_else(|| format!("{:?}", metadata.kind))
-    }
-}
-
-fn copy_status(snippet: &str) -> String {
-    let clean = snippet.trim().replace('\n', " ").replace('\r', " ");
-    let status = format!("Copied {}", clean);
-    let char_count = status.chars().count();
-    if char_count > 70 {
-        let truncated: String = status.chars().take(67).collect();
-        format!("{}...", truncated)
-    } else {
-        status
-    }
-}
-
-fn event_loop(
-    terminal: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<&mut Stdout>>,
-    state: &mut AppState,
-    index: &mut Arc<SearchIndex>,
-) -> Result<()> {
-    loop {
-        if state.should_reload(Duration::from_millis(SEARCH_DEBOUNCE_MS)) {
-            if !state.loading {
-                state.loading = true;
-                terminal.draw(|frame| draw_frame(frame, state))?;
-            }
-            let interrupted = rebuild_items_streaming(terminal, state, index)?;
-            if !interrupted {
-                ensure_preview(state)?;
-            }
-            terminal.draw(|frame| draw_frame(frame, state))?;
-            if interrupted {
-                continue;
-            }
-        }
-        if event::poll(Duration::from_millis(200))? {
-            match event::read()? {
-                Event::Key(KeyEvent {
-                    code, modifiers, ..
-                }) => match code {
-                    KeyCode::Enter => {
-                        ensure_preview(state)?;
-                        if let Some(item) = state.selected_item().or_else(|| state.items.first()) {
-                            copy_by_selector(&item.metadata.hash)?;
-                            let snippet = preview_text_for_state(state, &item.metadata);
-                            let clean_snippet = snippet.replace('\n', " ").replace('\r', " ");
-                            eprintln!("Copied: {}", clean_snippet);
-                            state.set_status(copy_status(&clean_snippet));
-                            if !modifiers.contains(KeyModifiers::SHIFT) {
-                                break;
-                            }
-                        }
-                    }
-                    KeyCode::Char('c') if modifiers.contains(KeyModifiers::CONTROL) => {
-                        break;
-                    }
-                    KeyCode::Backspace if modifiers.contains(KeyModifiers::ALT) => {
-                        if let Some(item) = state.selected_item() {
-                            delete_entry(&item.metadata.hash)?;
-                            rebuild_items(state, index)?;
-                            state.set_status("Deleted item");
-                        }
-                    }
-                    KeyCode::Delete if modifiers.contains(KeyModifiers::ALT) => {
-                        if let Some(item) = state.selected_item() {
-                            delete_entry(&item.metadata.hash)?;
-                            rebuild_items(state, index)?;
-                            state.set_status("Deleted item");
-                        }
-                    }
-                    KeyCode::Down => {
-                        if state.selected + 1 >= state.items.len() {
-                            let interrupted = maybe_load_more(terminal, state, index)?;
-                            if interrupted {
-                                continue;
-                            }
-                        }
-                        state.next();
-                    }
-                    KeyCode::Up => {
-                        state.previous();
-                    }
-                    KeyCode::Char(ch) => {
-                        if !modifiers.contains(KeyModifiers::CONTROL) {
-                            state.handle_char(ch);
-                        }
-                    }
-                    KeyCode::Backspace => {
-                        state.backspace();
-                    }
-                    KeyCode::Esc => {
-                        if let Some(original) = &state.sticky_query {
-                            state.filter = original.clone();
-                        } else {
-                            state.filter.clear();
-                        }
-                        state.selected = 0;
-                        state.invalidate_preview();
-                        state.query = state.filter.clone();
-                        state.mark_filter_dirty();
-                    }
-                    other => {
-                        state.handle_key(other);
-                    }
-                },
-                _ => {}
-            }
-        }
-        ensure_preview(state)?;
-        terminal.draw(|frame| draw_frame(frame, state))?;
-    }
-    Ok(())
+    state.preview = load_item_preview(&item.metadata)
+        .ok()
+        .map(|content| PreviewState { hash, content });
 }

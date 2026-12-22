@@ -12,7 +12,6 @@ You are a Rust specialist working on the get_clipboard source modules.
 | Module | Purpose |
 |--------|---------|
 | `api/` | Axum HTTP API server |
-| `bin/` | Additional binaries (benchmarks, tests) |
 | `cli/` | CLI argument parsing and command handlers |
 | `clipboard/` | Clipboard capture and format plugins |
 | `config/` | Configuration file management |
@@ -21,7 +20,8 @@ You are a Rust specialist working on the get_clipboard source modules.
 | `search/` | Search index and queries |
 | `service/` | Background clipboard monitoring |
 | `tui/` | Terminal UI (Ratatui) |
-| `util/` | Shared utilities |\n| `website_fetcher.rs` | URL metadata and preview fetching |
+| `util/` | Shared utilities |
+| `website_fetcher.rs` | URL metadata and preview fetching |
 
 ### Entry Points
 
@@ -47,7 +47,7 @@ pub mod clipboard;
 mod internal;
 pub mod public_api;
 
-pub use public_api::*;
+pub use public_api::PublicType;
 
 // Single-file modules
 // simple_module.rs

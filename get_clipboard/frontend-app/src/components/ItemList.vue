@@ -47,7 +47,7 @@
 
         <div class="flex-1 min-w-0">
           <div class="text-sm text-gray-900 truncate font-normal">
-            {{ item.summary || item.data }}
+            {{ item.summary || item.type }}
           </div>
         </div>
         
@@ -65,6 +65,7 @@
 
 <script setup>
 import { watch, nextTick, ref } from 'vue'
+import { formatBytes } from '../utils/format'
 import { PhTextT, PhImage as PhImageIcon, PhFile as PhFileIcon, PhCube, PhGhost } from '@phosphor-icons/vue'
 
 const props = defineProps({
@@ -75,7 +76,7 @@ const props = defineProps({
   loading: Boolean
 })
 
-const emit = defineEmits(['select', 'copy-index', 'toggle-select', 'scroll', 'delete-selected', 'clear-selection', 'toast', 'multi-select'])
+const emit = defineEmits(['select', 'scroll', 'toast', 'multi-select'])
 
 const isDragging = ref(false)
 const dragStartId = ref(null)
@@ -145,14 +146,6 @@ const copyIndexWithToast = (item) => {
   navigator.clipboard.writeText(String(index)).then(() => {
     emit('toast', { title: 'Copied', message: `Index ${index} copied`, type: 'success' })
   })
-}
-
-const formatBytes = (bytes) => {
-  if (bytes === 0) return '0 B'
-  const k = 1024
-  const sizes = ['B', 'KB', 'MB', 'GB']
-  const i = Math.floor(Math.log(bytes) / Math.log(k))
-  return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i]
 }
 </script>
 

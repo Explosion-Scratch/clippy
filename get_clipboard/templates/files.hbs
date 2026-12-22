@@ -94,7 +94,7 @@
             <div id="fullList" class="file-list-container">
                 <ul class="file-list">
                     {{#each files}}
-                    <a href="#" class="file-item" onclick="copyPath('{{path}}'); return false;"
+                    <a href="#" class="file-item" data-path="{{path}}" onclick="copyPath(this.dataset.path); return false;"
                         title="Click to copy path">
                         <div class="file-icon">
                             <svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 256 256">
@@ -121,7 +121,7 @@
             <div class="file-list-container compact-mode">
                 <ul class="file-list">
                     {{#each files}}
-                    <div class="file-item" onclick="copyPath('{{path}}'); return false;" title="{{path}}">
+                    <div class="file-item" data-path="{{path}}" onclick="copyPath(this.dataset.path); return false;" title="{{path}}">
                         <div class="file-info">
                             <div class="file-name">{{name}}</div>
                             <div class="file-meta">

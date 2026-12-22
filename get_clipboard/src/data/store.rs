@@ -1,503 +1,28 @@
-use crate::clipboard::{plugins, ClipboardSnapshot};
+//! Storing, loading and copying clipboard items.
+
+use crate::clipboard::mac::ClipboardContent;
 use crate::clipboard::plugins::PluginCapture;
-use crate::config::{ensure_data_dir, load_config};
-use crate::data::model::{EntryKind, EntryMetadata, JournalEntry, SearchIndex, SearchIndexRecord};
+use crate::clipboard::{ClipboardSnapshot, mac, plugins};
+use crate::config::{ensure_data_dir, io::set_data_dir, load_config};
+use crate::data::import::{self, MergeReport, Transfer, read_metadata, write_metadata};
+use crate::data::index::{self, data_dir, ordered_records, record_from};
+use crate::data::model::{EntryKind, EntryMetadata, SearchIndexRecord};
 use crate::fs::layout;
-pub use crate::search::SelectionFilter;
-use crate::search::{SearchOptions, search};
+use crate::search::{SearchOptions, SelectionFilter, search};
+use crate::util::cancel::CancelFlag;
+use crate::util::text::{collapse_whitespace, strip_html, strip_rtf};
 use crate::util::time::{self, OffsetDateTime};
-use anyhow::{Context, Result, anyhow};
-use clipboard_rs::{Clipboard, ClipboardContext};
+use anyhow::{Context, Result, ensure};
 use image::ImageReader;
-use parking_lot::RwLock;
 use serde_json::{self, Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
-use std::io::{BufRead, Read, Write};
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-
-struct SharedState {
-    index: Arc<SearchIndex>,
-    sorted_hashes: Vec<String>,
-    sorted_valid: bool,
-    journal_len: u64,
-}
-
-static STATE: parking_lot::Once = parking_lot::Once::new();
-static STATE_LOCK: RwLock<Option<SharedState>> = RwLock::new(None);
-
-const COMPACT_THRESHOLD: u64 = 500;
-const MAX_SEARCH_TEXT_CHARS: usize = 65536;
-const MAX_SEARCH_TEXT_SEGMENTS: usize = 4;
 
 enum CopyCountMode {
     Increment,
     Override(u64),
-}
-
-fn init_state() {
-    STATE.call_once(|| {
-        let index = match load_from_journal() {
-            Ok(idx) => idx,
-            Err(e) => {
-                eprintln!("Warning: Failed to load journal, starting fresh: {e}");
-                HashMap::new()
-            }
-        };
-        let mut guard = STATE_LOCK.write();
-        *guard = Some(SharedState {
-            index: Arc::new(index),
-            sorted_hashes: Vec::new(),
-            sorted_valid: false,
-            journal_len: 0,
-        });
-    });
-}
-
-fn with_state<F, R>(f: F) -> R
-where
-    F: FnOnce(&SharedState) -> R,
-{
-    init_state();
-    let guard = STATE_LOCK.read();
-    f(guard.as_ref().expect("state initialized"))
-}
-
-fn with_state_mut<F, R>(f: F) -> R
-where
-    F: FnOnce(&mut SharedState) -> R,
-{
-    init_state();
-    let mut guard = STATE_LOCK.write();
-    f(guard.as_mut().expect("state initialized"))
-}
-
-pub fn load_index() -> Result<Arc<SearchIndex>> {
-    Ok(with_state(|s| Arc::clone(&s.index)))
-}
-
-pub fn ensure_index() -> Result<Arc<SearchIndex>> {
-    load_index()
-}
-
-pub fn sorted_hashes() -> Vec<String> {
-    with_state_mut(|state| {
-        if !state.sorted_valid {
-            let idx = &state.index;
-            let mut hashes: Vec<String> = idx.keys().cloned().collect();
-            hashes.sort_by(|a, b| {
-                let ra = idx.get(a).unwrap();
-                let rb = idx.get(b).unwrap();
-                rb.last_seen.cmp(&ra.last_seen)
-            });
-            state.sorted_hashes = hashes;
-            state.sorted_valid = true;
-
-        }
-        state.sorted_hashes.clone()
-    })
-}
-
-/// Count item directories under `objects/ab/cd/<hash>/`.
-/// Used to detect out-of-band disk changes without a full rescan.
-fn count_items_on_disk(data_dir: &Path) -> Result<usize> {
-    let mut count = 0;
-    let objects_dir = layout::objects_dir(data_dir);
-    if !objects_dir.exists() {
-        return Ok(0);
-    }
-    for first in read_dir_sorted(&objects_dir)? {
-        let first_path = first.path();
-        if !first_path.is_dir() { continue; }
-        for second in read_dir_sorted(&first_path)? {
-            let second_path = second.path();
-            if !second_path.is_dir() { continue; }
-            for item in read_dir_sorted(&second_path)? {
-                let item_path = item.path();
-                if !item_path.is_dir() { continue; }
-                if item_path.join("metadata.json").exists() { count += 1; }
-            }
-        }
-    }
-    Ok(count)
-}
-
-/// Rebuild the search index by scanning every object directory on disk.
-/// Used when the on-disk item count disagrees with the stored count,
-/// meaning items were added or removed outside the journal.
-fn scan_objects_metadata(data_dir: &Path) -> Result<SearchIndex> {
-    let mut index = HashMap::new();
-    let objects_dir = layout::objects_dir(data_dir);
-    if !objects_dir.exists() {
-        return Ok(index);
-    }
-    for first in read_dir_sorted(&objects_dir)? {
-        let first_path = first.path();
-        if !first_path.is_dir() { continue; }
-        for second in read_dir_sorted(&first_path)? {
-            let second_path = second.path();
-            if !second_path.is_dir() { continue; }
-            for item in read_dir_sorted(&second_path)? {
-                let item_dir = item.path();
-                if !item_dir.is_dir() { continue; }
-                let metadata_path = item_dir.join("metadata.json");
-                if !metadata_path.exists() { continue; }
-                let bytes = match fs::read(&metadata_path) {
-                    Ok(b) => b,
-                    Err(_) => continue,
-                };
-                let meta: EntryMetadata = match serde_json::from_slice(&bytes) {
-                    Ok(m) => m,
-                    Err(_) => continue,
-                };
-                index.insert(meta.hash.clone(), SearchIndexRecord {
-                    hash: meta.hash.clone(),
-                    last_seen: meta.last_seen,
-                    kind: meta.kind.clone(),
-                    copy_count: meta.copy_count,
-                    summary: meta.summary.clone(),
-                    search_text: meta.search_text.clone(),
-                    detected_formats: meta.detected_formats.clone(),
-                    byte_size: meta.byte_size,
-                    relative_path: meta.relative_path.clone(),
-                });
-            }
-        }
-    }
-    Ok(index)
-}
-
-pub fn refresh_index() -> Result<()> {
-    let new_index = load_from_journal()?;
-    with_state_mut(|state| {
-        state.index = Arc::new(new_index);
-        state.sorted_valid = false;
-    });
-
-    Ok(())
-}
-
-fn mutate_index<F>(f: F)
-where
-    F: FnOnce(&mut SearchIndex),
-{
-    with_state_mut(|state| {
-        let mut new_map = (*state.index).clone();
-        f(&mut new_map);
-        state.index = Arc::new(new_map);
-        state.sorted_valid = false;
-    });
-}
-
-// --- Journal persistence ---
-
-fn load_from_journal() -> Result<SearchIndex> {
-    let config = load_config()?;
-    let data_dir = ensure_data_dir(&config)?;
-
-    migrate_legacy_data(&data_dir)?;
-
-    let snapshot_file = layout::snapshot_path(&data_dir);
-    let journal_file = layout::journal_path(&data_dir);
-
-    let mut index: SearchIndex = if snapshot_file.exists() {
-        let bytes = fs::read(&snapshot_file)
-            .context("Failed to read journal snapshot")?;
-        serde_json::from_slice(&bytes)
-            .context("Failed to parse journal snapshot")?
-    } else {
-        HashMap::new()
-    };
-
-    if journal_file.exists() {
-        let file = fs::File::open(&journal_file)
-            .context("Failed to open journal")?;
-        let reader = std::io::BufReader::new(file);
-        for line in reader.lines() {
-            let line = match line {
-                Ok(l) => l,
-                Err(_) => continue,
-            };
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            match serde_json::from_str::<JournalEntry>(trimmed) {
-                Ok(entry) => apply_journal_entry(&mut index, &entry),
-                Err(e) => {
-                    eprintln!("Warning: Skipping corrupt journal line: {e}");
-                }
-            }
-        }
-    }
-
-    // Self-heal when items were added or removed on disk outside the
-    // journal (e.g. manual edits): compare the on-disk object count
-    // against the stored count and rebuild from disk on mismatch.
-    let disk_count = count_items_on_disk(&data_dir).unwrap_or(0);
-    let count_file = data_dir.join("index_count.txt");
-    let stored_count = fs::read_to_string(&count_file)
-        .ok()
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .unwrap_or(index.len());
-    if disk_count != stored_count {
-        eprintln!(
-            "Warning: on-disk item count ({disk_count}) differs from stored count ({stored_count}); rebuilding index from disk"
-        );
-        index = scan_objects_metadata(&data_dir)?;
-        // Persist the rebuilt index as a fresh snapshot. The journal is
-        // subsumed by it, so truncate the journal and record the new count.
-        let tmp_snapshot = snapshot_file.with_extension("snapshot.tmp");
-        let bytes = serde_json::to_vec(&index)?;
-        fs::write(&tmp_snapshot, bytes)?;
-        fs::rename(&tmp_snapshot, &snapshot_file)?;
-        let _ = fs::write(&journal_file, b"");
-        let _ = fs::write(&count_file, disk_count.to_string());
-    } else if !count_file.exists() {
-        let _ = fs::write(&count_file, disk_count.to_string());
-    }
-
-    Ok(index)
-}
-
-fn apply_journal_entry(index: &mut SearchIndex, entry: &JournalEntry) {
-    match entry {
-        JournalEntry::Add { hash, .. } => {
-            if let Some(record) = entry.to_record() {
-                index.insert(hash.clone(), record);
-            }
-        }
-        JournalEntry::Delete { hash } => {
-            index.remove(hash);
-        }
-    }
-}
-
-fn append_journal(entry: &JournalEntry) {
-    if let Ok(config) = load_config() {
-        if let Ok(data_dir) = ensure_data_dir(&config) {
-            let journal_file = layout::journal_path(&data_dir);
-            if let Ok(mut file) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&journal_file)
-            {
-                if let Ok(line) = serde_json::to_string(entry) {
-                    let _ = writeln!(file, "{}", line);
-                }
-            }
-
-            let should_compact = with_state_mut(|state| {
-                state.journal_len += 1;
-                state.journal_len >= COMPACT_THRESHOLD
-            });
-            if should_compact {
-                let _ = compact_journal(&data_dir);
-            }
-        }
-    }
-}
-
-fn compact_journal(data_dir: &Path) -> Result<()> {
-    let index = with_state(|s| Arc::clone(&s.index));
-    let snapshot_file = layout::snapshot_path(data_dir);
-    let journal_file = layout::journal_path(data_dir);
-
-    let tmp_snapshot = snapshot_file.with_extension("snapshot.tmp");
-    let bytes = serde_json::to_vec(&*index)?;
-    fs::write(&tmp_snapshot, bytes)?;
-    fs::rename(&tmp_snapshot, &snapshot_file)?;
-
-    let _ = fs::write(&journal_file, b"");
-
-    // Record the on-disk object count so future loads can detect
-    // out-of-band changes without a full rescan.
-    let disk_count = count_items_on_disk(data_dir).unwrap_or(index.len());
-    let _ = fs::write(data_dir.join("index_count.txt"), disk_count.to_string());
-
-    with_state_mut(|state| {
-        state.journal_len = 0;
-    });
-    Ok(())
-}
-
-// --- Legacy migration ---
-
-fn migrate_legacy_data(data_dir: &Path) -> Result<()> {
-    let objects_dir = layout::objects_dir(data_dir);
-    if objects_dir.exists() {
-        return Ok(());
-    }
-
-    let legacy_index = layout::legacy_index_path(data_dir);
-    let has_legacy = legacy_index.exists() || has_year_dirs(data_dir);
-    if !has_legacy {
-        return Ok(());
-    }
-
-    eprintln!("Migrating clipboard data to new storage format...");
-
-    let old_index: SearchIndex = if legacy_index.exists() {
-        match fs::read(&legacy_index) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
-            Err(_) => HashMap::new(),
-        }
-    } else {
-        scan_legacy_metadata(data_dir)?
-    };
-
-    let mut journal_entries = Vec::new();
-    let mut migrated = 0;
-
-    for (hash, record) in &old_index {
-        let old_dir = data_dir.join(&record.relative_path);
-        if !old_dir.exists() {
-            continue;
-        }
-
-        let new_dir = layout::item_dir(data_dir, hash);
-        if new_dir.exists() {
-            continue;
-        }
-
-        if let Some(parent) = new_dir.parent() {
-            fs::create_dir_all(parent)?;
-        }
-
-        fs::rename(&old_dir, &new_dir).or_else(|_| copy_dir_recursive(&old_dir, &new_dir))?;
-
-        let meta_path = new_dir.join("metadata.json");
-        if meta_path.exists() {
-            if let Ok(bytes) = fs::read(&meta_path) {
-                if let Ok(mut meta) = serde_json::from_slice::<EntryMetadata>(&bytes) {
-                    meta.relative_path = layout::relative_path_for_hash(hash);
-                    if let Ok(new_bytes) = serde_json::to_vec_pretty(&meta) {
-                        let _ = fs::write(&meta_path, new_bytes);
-                    }
-                }
-            }
-        }
-
-        journal_entries.push(JournalEntry::from_record(record));
-        migrated += 1;
-    }
-
-    if !journal_entries.is_empty() {
-        let snapshot_file = layout::snapshot_path(data_dir);
-        let mut new_index: SearchIndex = HashMap::new();
-        for entry in &journal_entries {
-            if let Some(mut record) = entry.to_record() {
-                record.relative_path = layout::relative_path_for_hash(&record.hash);
-                new_index.insert(record.hash.clone(), record);
-            }
-        }
-        let bytes = serde_json::to_vec(&new_index)?;
-        fs::write(&snapshot_file, bytes)?;
-    }
-
-    cleanup_legacy_dirs(data_dir);
-    let _ = fs::remove_file(&legacy_index);
-
-    eprintln!("Migration complete: {migrated} items moved to new format.");
-    Ok(())
-}
-
-fn has_year_dirs(data_dir: &Path) -> bool {
-    if let Ok(entries) = fs::read_dir(data_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.len() == 4 && name.chars().all(|c| c.is_ascii_digit()) && entry.path().is_dir() {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn scan_legacy_metadata(data_dir: &Path) -> Result<SearchIndex> {
-    let mut index = HashMap::new();
-    for year in read_dir_sorted(data_dir)? {
-        let year_path = year.path();
-        if !year_path.is_dir() { continue; }
-        for month in read_dir_sorted(&year_path)? {
-            let month_path = month.path();
-            if !month_path.is_dir() { continue; }
-            for first in read_dir_sorted(&month_path)? {
-                let first_path = first.path();
-                if !first_path.is_dir() { continue; }
-                for second in read_dir_sorted(&first_path)? {
-                    let second_path = second.path();
-                    if !second_path.is_dir() { continue; }
-                    for item in read_dir_sorted(&second_path)? {
-                        let item_dir = item.path();
-                        if !item_dir.is_dir() { continue; }
-                        let metadata_path = item_dir.join("metadata.json");
-                        if !metadata_path.exists() { continue; }
-                        let bytes = match fs::read(&metadata_path) {
-                            Ok(b) => b,
-                            Err(_) => continue,
-                        };
-                        let meta: EntryMetadata = match serde_json::from_slice(&bytes) {
-                            Ok(m) => m,
-                            Err(_) => continue,
-                        };
-                        index.insert(meta.hash.clone(), SearchIndexRecord {
-                            hash: meta.hash.clone(),
-                            last_seen: meta.last_seen,
-                            kind: meta.kind.clone(),
-                            copy_count: meta.copy_count,
-                            summary: meta.summary.clone(),
-                            search_text: meta.search_text.clone(),
-                            detected_formats: meta.detected_formats.clone(),
-                            byte_size: meta.byte_size,
-                            relative_path: meta.relative_path.clone(),
-                        });
-                    }
-                }
-            }
-        }
-    }
-    Ok(index)
-}
-
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let ty = entry.file_type()?;
-        let dest = dst.join(entry.file_name());
-        if ty.is_dir() {
-            copy_dir_recursive(&entry.path(), &dest)?;
-        } else {
-            fs::copy(entry.path(), dest)?;
-        }
-    }
-    Ok(())
-}
-
-fn cleanup_legacy_dirs(data_dir: &Path) {
-    if let Ok(entries) = fs::read_dir(data_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.len() == 4 && name.chars().all(|c| c.is_ascii_digit()) && entry.path().is_dir() {
-                let _ = fs::remove_dir_all(entry.path());
-            }
-        }
-    }
-}
-
-fn read_dir_sorted(path: &Path) -> Result<Vec<fs::DirEntry>> {
-    if !path.is_dir() {
-        return Ok(Vec::new());
-    }
-    let mut entries: Vec<_> = fs::read_dir(path)?
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .filter(|e| e.path().is_dir())
-        .collect();
-    entries.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
-    Ok(entries)
 }
 
 // --- Core storage operations ---
@@ -510,20 +35,18 @@ pub fn store_snapshot(snapshot: ClipboardSnapshot) -> Result<EntryMetadata> {
     );
 
     let hash = snapshot.compute_hash();
-    let timestamp = time::now();
+    let timestamp = index::next_timestamp(time::now())?;
     let sources = snapshot.sources();
     let detected_formats = snapshot.detected_formats.clone();
-    let summary_hint = snapshot.summary.clone();
 
     persist_entry(
         &hash,
         timestamp,
         &plugin_captures,
-        summary_hint,
+        None,
         detected_formats,
         sources,
         CopyCountMode::Increment,
-        None,
         None,
     )
 }
@@ -556,7 +79,6 @@ pub fn store_json_item(item: &plugins::ClipboardJsonFullItem) -> Result<EntryMet
     let summary = item.summary.clone();
     let copy_count = item.copy_count.unwrap_or(1);
     let sources = item.sources.clone();
-    let search_override = item.search_text.clone();
 
     persist_entry(
         &hash,
@@ -566,21 +88,14 @@ pub fn store_json_item(item: &plugins::ClipboardJsonFullItem) -> Result<EntryMet
         detected_formats,
         sources,
         CopyCountMode::Override(copy_count),
-        search_override,
         first_seen,
     )
 }
 
+/// Put contents on the clipboard that are not part of the history yet; the
+/// watcher records them like any other copy.
 pub fn copy_json_item(item: &plugins::ClipboardJsonFullItem) -> Result<()> {
-    let import = plugins::prepare_import(item)?;
-    anyhow::ensure!(
-        !import.clipboard_contents.is_empty(),
-        "Clipboard payload included no formats"
-    );
-    let ctx = ClipboardContext::new().map_err(|e| anyhow!("Failed to access clipboard: {e}"))?;
-    ctx.set(import.clipboard_contents)
-        .map_err(|e| anyhow!("Failed to set clipboard: {e}"))?;
-    Ok(())
+    mac::write(&plugins::prepare_import(item)?.clipboard_contents, false)
 }
 
 fn inferred_detected_formats(import: &plugins::ClipboardJsonImport) -> Vec<String> {
@@ -601,57 +116,6 @@ fn inferred_detected_formats(import: &plugins::ClipboardJsonImport) -> Vec<Strin
     formats
 }
 
-fn build_search_text(
-    captures: &[PluginCapture],
-    summary: &str,
-    override_text: Option<&str>,
-) -> Option<String> {
-    if let Some(override_text) = override_text {
-        let clipped = clip_search_text(override_text);
-        if !clipped.is_empty() {
-            return Some(clipped);
-        }
-    }
-
-    let mut seen_search = HashSet::new();
-    let mut search_segments = Vec::new();
-    for capture in captures {
-        if let Some(text) = capture.search_text.as_ref() {
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if seen_search.insert(trimmed.to_string()) {
-                let segment_max = MAX_SEARCH_TEXT_CHARS / MAX_SEARCH_TEXT_SEGMENTS.max(1);
-                let clipped = clip_search_text_to_max(trimmed, segment_max);
-                if !clipped.is_empty() {
-                    search_segments.push(clipped);
-                }
-                if search_segments.len() >= MAX_SEARCH_TEXT_SEGMENTS {
-                    break;
-                }
-            }
-        }
-    }
-
-    if search_segments.is_empty() {
-        let fallback = clip_search_text(summary);
-        if fallback.is_empty() {
-            None
-        } else {
-            Some(fallback)
-        }
-    } else {
-        let joined = search_segments.join("\n\n");
-        let clipped = clip_search_text(&joined);
-        if clipped.is_empty() {
-            None
-        } else {
-            Some(clipped)
-        }
-    }
-}
-
 fn combine_sources(captures: &[PluginCapture], base_sources: Vec<String>) -> Vec<String> {
     let mut source_set = HashSet::new();
     let mut combined = Vec::new();
@@ -670,6 +134,7 @@ fn combine_sources(captures: &[PluginCapture], base_sources: Vec<String>) -> Vec
     combined
 }
 
+#[allow(clippy::too_many_arguments)]
 fn persist_entry(
     hash: &str,
     timestamp: OffsetDateTime,
@@ -678,26 +143,19 @@ fn persist_entry(
     detected_formats: Vec<String>,
     base_sources: Vec<String>,
     copy_mode: CopyCountMode,
-    search_override: Option<String>,
     first_seen_override: Option<OffsetDateTime>,
 ) -> Result<EntryMetadata> {
     anyhow::ensure!(!plugin_captures.is_empty(), "No plugin captures available");
 
-    let config = load_config()?;
-    let data_dir = ensure_data_dir(&config)?;
-    let item_dir = layout::item_dir(&data_dir, hash);
+    let data_dir = data_dir()?;
+    let item_dir = layout::item_dir(&data_dir, hash)?;
     layout::ensure_dir(&item_dir)?;
 
     let mut wrote_file = false;
     for capture in plugin_captures {
         for output in &capture.files {
             let dest = item_dir.join(&output.filename);
-            if let Some(parent) = dest.parent() {
-                layout::ensure_dir(parent)?;
-            }
-            fs::write(&dest, &output.bytes).with_context(|| {
-                format!("Failed to write snapshot content to {}", dest.display())
-            })?;
+            layout::write_atomic(&dest, &output.bytes)?;
             wrote_file = true;
         }
     }
@@ -728,8 +186,6 @@ fn persist_entry(
         })
         .unwrap_or_else(|| prioritized.kind.to_string());
 
-    let search_text = build_search_text(plugin_captures, &summary, search_override.as_deref());
-
     let total_byte_size: u64 = plugin_captures
         .iter()
         .map(|capture| capture.byte_size)
@@ -753,14 +209,16 @@ fn persist_entry(
 
     let entry_kind = prioritized.entry_kind.clone();
     let relative_path = layout::relative_path_for_hash(hash);
-    let metadata_path = item_dir.join("metadata.json");
 
-    let metadata = if metadata_path.exists() {
-        let mut existing: EntryMetadata = serde_json::from_slice(&fs::read(&metadata_path)?)?;
+    let metadata = if let Ok(mut existing) = read_metadata(&item_dir) {
+        // Importing an old export must not push an item back in time.
+        let timestamp = timestamp.max(existing.last_seen);
+        if let Some(first_seen) = first_seen_override {
+            existing.first_seen = existing.first_seen.min(first_seen);
+        }
         existing.last_seen = timestamp;
         existing.byte_size = total_byte_size;
         existing.summary = Some(summary.clone());
-        existing.search_text = search_text.clone();
         existing.detected_formats = detected_formats.clone();
         existing.sources = combined_sources.clone();
         existing.files = combined_sources.clone();
@@ -773,7 +231,7 @@ fn persist_entry(
                 existing.copy_count = existing.copy_count.saturating_add(1);
             }
             CopyCountMode::Override(value) => {
-                existing.copy_count = value.max(1);
+                existing.copy_count = existing.copy_count.max(value);
             }
         }
         existing
@@ -792,7 +250,7 @@ fn persist_entry(
             byte_size: total_byte_size,
             sources: combined_sources.clone(),
             summary: Some(summary.clone()),
-            search_text: search_text.clone(),
+            search_text: None,
             version: env!("CARGO_PKG_VERSION").to_string(),
             relative_path,
             content_filename: primary.clone(),
@@ -801,50 +259,31 @@ fn persist_entry(
         }
     };
 
-    fs::write(&metadata_path, serde_json::to_vec_pretty(&metadata)?)?;
-
-    let record = SearchIndexRecord {
-        hash: metadata.hash.clone(),
-        last_seen: metadata.last_seen,
-        kind: metadata.kind.clone(),
-        copy_count: metadata.copy_count,
-        summary: metadata.summary.clone(),
-        search_text: metadata.search_text.clone(),
-        detected_formats: metadata.detected_formats.clone(),
-        byte_size: metadata.byte_size,
-        relative_path: metadata.relative_path.clone(),
-    };
-    let journal_entry = JournalEntry::from_record(&record);
-    mutate_index(|idx| {
-        idx.insert(record.hash.clone(), record);
-    });
-    append_journal(&journal_entry);
+    write_metadata(&item_dir, &metadata)?;
+    index::insert(record_from(&metadata, |name| {
+        plugin_captures
+            .iter()
+            .flat_map(|capture| &capture.files)
+            .find(|file| file.filename == name)
+            .map(|file| file.bytes.clone())
+    }))?;
 
     Ok(metadata)
 }
 
-fn clip_search_text(input: &str) -> String {
-    clip_search_text_to_max(input, MAX_SEARCH_TEXT_CHARS)
-}
-
-fn clip_search_text_to_max(input: &str, max_chars: usize) -> String {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    trimmed.chars().take(max_chars).collect::<String>()
-}
-
 // --- Query operations ---
-
 
 #[derive(Clone)]
 pub struct HistoryItem {
-    pub summary: String,
-    pub kind: String,
     pub metadata: EntryMetadata,
     pub offset: usize,
     pub global_offset: usize,
+}
+
+impl HistoryItem {
+    pub fn summary(&self) -> &str {
+        self.metadata.summary.as_deref().unwrap_or("Clipboard item")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -862,328 +301,271 @@ pub struct ItemPreview {
     pub dimensions: Option<(u32, u32)>,
 }
 
+/// Returns the requested page and whether more items follow.
 pub fn load_history_items(
-    index: &SearchIndex,
     options: &SearchOptions,
+    cancel: &CancelFlag,
 ) -> Result<(Vec<HistoryItem>, bool)> {
-    let result = search(index, options);
     let mut items = Vec::new();
-    for hit in result.hits {
-        match load_metadata(&hit.hash) {
-            Ok(metadata) => {
-                let summary = hit
-                    .summary
-                    .clone()
-                    .or_else(|| metadata.summary.clone())
-                    .unwrap_or_else(|| String::from("Clipboard item"));
-                items.push(HistoryItem {
-                    summary,
-                    kind: format!("{:?}", hit.kind),
-                    metadata,
-                    offset: hit.offset,
-                    global_offset: hit.global_offset,
-                });
-            }
-            Err(error) => {
-                eprintln!(
-                    "Warning: Failed to load metadata for {}: {}",
-                    hit.hash, error
-                );
-            }
-        }
-    }
-    Ok((items, result.has_more))
+    let has_more = stream_history_items(options, cancel, |item| {
+        items.push(item);
+        Ok(true)
+    })?;
+    Ok((items, has_more))
 }
 
+/// Pass matching items on one by one until `callback` returns false.
 pub fn stream_history_items<F>(
-    index: &SearchIndex,
     options: &SearchOptions,
+    cancel: &CancelFlag,
     mut callback: F,
-) -> Result<()>
+) -> Result<bool>
 where
-    F: FnMut(&HistoryItem) -> Result<bool>,
+    F: FnMut(HistoryItem) -> Result<bool>,
 {
-    let result = search(index, options);
+    let result = search(&ordered_records()?, options, cancel)?;
     for hit in result.hits {
+        cancel.check()?;
         match load_metadata(&hit.hash) {
             Ok(metadata) => {
-                let summary = hit
-                    .summary
-                    .clone()
-                    .or_else(|| metadata.summary.clone())
-                    .unwrap_or_else(|| String::from("Clipboard item"));
                 let item = HistoryItem {
-                    summary,
-                    kind: format!("{:?}", hit.kind),
                     metadata,
                     offset: hit.offset,
                     global_offset: hit.global_offset,
                 };
-                if !callback(&item)? {
+                if !callback(item)? {
                     break;
                 }
             }
-            Err(error) => {
-                eprintln!(
-                    "Warning: Failed to load metadata for {}: {}",
-                    hit.hash, error
-                );
-            }
+            Err(error) => eprintln!("Skipped item {}: {error:#}", hit.hash),
         }
     }
-    Ok(())
+    Ok(result.has_more)
 }
 
-pub fn history_stream(
-    index: &SearchIndex,
-    limit: Option<usize>,
-    query: Option<String>,
-    filter: &SelectionFilter,
-    from: Option<OffsetDateTime>,
-    to: Option<OffsetDateTime>,
-) -> Result<impl Iterator<Item = HistoryItem>> {
-    let mut options = SearchOptions::default();
-    options.limit = limit;
-    options.query = query;
-    options.filter = filter.clone();
-    options.from = from;
-    options.to = to;
-
-    let (items, _) = load_history_items(index, &options)?;
-    Ok(items.into_iter())
-}
-
-/// O(1) metadata lookup — constructs path directly from hash
 pub fn load_metadata(hash: &str) -> Result<EntryMetadata> {
-    let config = load_config()?;
-    let data_dir = ensure_data_dir(&config)?;
-    let meta_path = layout::metadata_path(&data_dir, hash);
-
-    if meta_path.exists() {
-        let meta: EntryMetadata = serde_json::from_slice(&fs::read(&meta_path)?)
-            .with_context(|| format!("Failed to parse metadata for {hash}"))?;
-        return Ok(meta);
-    }
-
-    Err(anyhow!("Metadata not found for {hash}"))
+    read_metadata(&item_dir(hash)?)
 }
 
-pub fn resolve_selector(
-    index: &SearchIndex,
-    selector: &str,
-    filter: &SelectionFilter,
-) -> Result<String> {
-    if selector.len() >= 6 {
-        if let Some(record) = index.get(selector) {
-            if !filter.matches(record) {
-                anyhow::bail!("Selector did not match active filters");
-            }
-            return Ok(record.hash.clone());
-        }
-    }
-    let offset: usize = selector
-        .parse()
-        .with_context(|| format!("Invalid selector {selector}"))?;
-    let mut records: Vec<_> = index
-        .values()
-        .filter(|record| filter.matches(record))
-        .collect();
-    records.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
-    if let Some(record) = records.get(offset) {
-        Ok(record.hash.clone())
+pub fn item_dir(hash: &str) -> Result<PathBuf> {
+    layout::item_dir(&data_dir()?, hash)
+}
+
+/// An item found by [`find_item`].
+pub struct Located {
+    pub hash: String,
+    /// Position among the items that pass the filter.
+    pub offset: usize,
+    /// Position in the whole history.
+    pub global_offset: usize,
+}
+
+/// Find an item by hash or by position (0 is the most recent item).
+pub fn find_item(selector: &str, filter: &SelectionFilter) -> Result<Option<Located>> {
+    let records = ordered_records()?;
+    let position = if selector.len() < 8 {
+        selector.parse::<usize>().ok()
     } else {
-        Err(anyhow!("No entry at offset {offset}"))
-    }
-}
-
-pub fn copy_by_selector(hash: &str) -> Result<EntryMetadata> {
-    let metadata = load_metadata(hash)?;
-    let config = load_config()?;
-    let data_dir = ensure_data_dir(&config)?;
-    let item_dir = data_dir.join(&metadata.relative_path);
-    let contents = plugins::rebuild_clipboard_contents(&metadata, &item_dir)?;
-    let ctx = ClipboardContext::new().map_err(|e| anyhow!("Failed to access clipboard: {e}"))?;
-    ctx.set(contents)
-        .map_err(|e| anyhow!("Failed to set clipboard: {e}"))?;
-    Ok(metadata)
-}
-
-pub fn copy_plain_by_selector(hash: &str) -> Result<EntryMetadata> {
-    let metadata = load_metadata(hash)?;
-    let config = load_config()?;
-    let data_dir = ensure_data_dir(&config)?;
-    let item_dir = data_dir.join(&metadata.relative_path);
-
-    let (order, map) = match plugins::extract_plugin_meta(&metadata)? {
-        Some(x) => x,
-        None => return Err(anyhow!("No plugin metadata found")),
+        None
     };
+    let found = records
+        .iter()
+        .enumerate()
+        .filter(|(_, record)| filter.matches(record))
+        .enumerate()
+        .find(|(offset, (_, record))| match position {
+            Some(position) => *offset == position,
+            None => record.hash == selector,
+        });
+    Ok(found.map(|(offset, (global_offset, record))| Located {
+        hash: record.hash.clone(),
+        offset,
+        global_offset,
+    }))
+}
 
-    let has_text = order.iter().any(|id| id == "text");
-    let has_image = order.iter().any(|id| id == "image");
-    let has_html = order.iter().any(|id| id == "html");
-    let has_rtf = order.iter().any(|id| id == "rtf");
-    let has_files = order.iter().any(|id| id == "files");
+/// Put an item on the clipboard and move it to the top of the history.
+pub fn copy_item(hash: &str) -> Result<EntryMetadata> {
+    let metadata = load_metadata(hash)?;
+    let contents = plugins::rebuild_clipboard_contents(&metadata, &item_dir(hash)?)?;
+    mac::write(&contents, true)?;
+    touch(metadata)
+}
 
-    if has_image && !has_text && !has_html && !has_rtf && !has_files {
-        let contents = plugins::rebuild_clipboard_contents(&metadata, &item_dir)?;
-        let ctx =
-            ClipboardContext::new().map_err(|e| anyhow!("Failed to access clipboard: {e}"))?;
-        ctx.set(contents)
-            .map_err(|e| anyhow!("Failed to set clipboard: {e}"))?;
-        return Ok(metadata);
-    }
+/// Like [`copy_item`], but without formatting.
+pub fn copy_item_plain(hash: &str) -> Result<EntryMetadata> {
+    let metadata = load_metadata(hash)?;
+    let contents = plugins::rebuild_clipboard_contents(&metadata, &item_dir(hash)?)?;
+    let plain = plain_text(&contents).map_or(contents, |text| vec![ClipboardContent::Text(text)]);
+    mac::write(&plain, true)?;
+    touch(metadata)
+}
 
-    let mut text_content: Option<String> = None;
+fn plain_text(contents: &[ClipboardContent]) -> Option<String> {
+    let find = |extract: fn(&ClipboardContent) -> Option<String>| contents.iter().find_map(extract);
+    find(|content| match content {
+        ClipboardContent::Text(text) => Some(text.clone()),
+        _ => None,
+    })
+    .or_else(|| {
+        find(|content| match content {
+            ClipboardContent::Html(html) => Some(strip_html(html)),
+            _ => None,
+        })
+    })
+    .or_else(|| {
+        find(|content| match content {
+            ClipboardContent::Rtf(rtf) => Some(strip_rtf(rtf)),
+            _ => None,
+        })
+    })
+    .or_else(|| {
+        find(|content| match content {
+            ClipboardContent::Files(paths) => Some(paths.join("\n")),
+            _ => None,
+        })
+    })
+}
 
-    if has_text {
-        if let Some(plugin_meta) = map.get("text") {
-            if let Some(plugin) = plugins::plugin_by_id("text") {
-                let stored_files = plugins::load_plugin_files(&item_dir, plugin_meta)?;
-                let ctx = plugins::PluginContext {
-                    metadata: &metadata,
-                    plugin_meta,
-                    item_dir: &item_dir,
-                    stored_files: &stored_files,
-                };
-                if let Ok(content) = plugin.to_clipboard_items(&ctx) {
-                    for item in content {
-                        if let clipboard_rs::common::ClipboardContent::Text(t) = item {
-                            text_content = Some(t);
-                            break;
-                        }
-                    }
-                }
-            }
+/// Record that an item was used just now.
+pub fn touch_item(hash: &str) -> Result<EntryMetadata> {
+    touch(load_metadata(hash)?)
+}
+
+fn touch(mut metadata: EntryMetadata) -> Result<EntryMetadata> {
+    metadata.copy_count = metadata.copy_count.saturating_add(1);
+    metadata.last_seen = index::next_timestamp(time::now())?;
+    write_metadata(&item_dir(&metadata.hash)?, &metadata)?;
+    let index = index::load_index()?;
+    let record = match index.get(&metadata.hash) {
+        Some(record) => SearchIndexRecord {
+            copy_count: metadata.copy_count,
+            last_seen: metadata.last_seen,
+            ..SearchIndexRecord::clone(record)
+        },
+        None => {
+            let dir = item_dir(&metadata.hash)?;
+            record_from(&metadata, |name| fs::read(dir.join(name)).ok())
         }
-    }
-
-    if text_content.is_none() && has_html {
-        if let Some(plugin_meta) = map.get("html") {
-            if let Some(plugin) = plugins::plugin_by_id("html") {
-                let stored_files = plugins::load_plugin_files(&item_dir, plugin_meta)?;
-                let ctx = plugins::PluginContext {
-                    metadata: &metadata,
-                    plugin_meta,
-                    item_dir: &item_dir,
-                    stored_files: &stored_files,
-                };
-                if let Ok(content) = plugin.to_clipboard_items(&ctx) {
-                    for item in content {
-                        if let clipboard_rs::common::ClipboardContent::Html(h) = item {
-                            text_content = Some(h);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if text_content.is_none() && has_rtf {
-        if let Some(plugin_meta) = map.get("rtf") {
-            if let Some(plugin) = plugins::plugin_by_id("rtf") {
-                let stored_files = plugins::load_plugin_files(&item_dir, plugin_meta)?;
-                let ctx = plugins::PluginContext {
-                    metadata: &metadata,
-                    plugin_meta,
-                    item_dir: &item_dir,
-                    stored_files: &stored_files,
-                };
-                if let Ok(content) = plugin.to_clipboard_items(&ctx) {
-                    for item in content {
-                        if let clipboard_rs::common::ClipboardContent::Rtf(r) = item {
-                            text_content = Some(r);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if text_content.is_none() && has_files {
-        if let Some(plugin_meta) = map.get("files") {
-            if let Some(entries) = plugin_meta.get("entries").and_then(|v| v.as_array()) {
-                let paths: Vec<String> = entries
-                    .iter()
-                    .filter_map(|entry| {
-                        entry
-                            .get("source_path")
-                            .or_else(|| entry.get("path"))
-                            .and_then(|v| v.as_str())
-                            .map(String::from)
-                    })
-                    .collect();
-                if !paths.is_empty() {
-                    text_content = Some(paths.join("\n"));
-                }
-            }
-        }
-    }
-
-    if let Some(text) = text_content {
-        let ctx =
-            ClipboardContext::new().map_err(|e| anyhow!("Failed to access clipboard: {e}"))?;
-        ctx.set_text(text)
-            .map_err(|e| anyhow!("Failed to set clipboard text: {e}"))?;
-        return Ok(metadata);
-    }
-
-    let contents = plugins::rebuild_clipboard_contents(&metadata, &item_dir)?;
-    let ctx = ClipboardContext::new().map_err(|e| anyhow!("Failed to access clipboard: {e}"))?;
-    ctx.set(contents)
-        .map_err(|e| anyhow!("Failed to set clipboard: {e}"))?;
+    };
+    index::insert(record)?;
     Ok(metadata)
 }
 
 pub fn delete_entry(hash: &str) -> Result<()> {
-    let config = load_config()?;
-    let data_dir = ensure_data_dir(&config)?;
-    let item_dir = layout::item_dir(&data_dir, hash);
+    let data_dir = data_dir()?;
+    let item_dir = layout::item_dir(&data_dir, hash)?;
     if item_dir.exists() {
-        fs::remove_dir_all(&item_dir)?;
+        fs::remove_dir_all(&item_dir)
+            .with_context(|| format!("Failed to delete {}", item_dir.display()))?;
     }
-    mutate_index(|idx| {
-        idx.remove(hash);
-    });
-    append_journal(&JournalEntry::delete(hash));
-
-    Ok(())
+    let _ = fs::remove_file(layout::thumbnail_path(&data_dir, hash));
+    index::remove(hash)
 }
 
-pub fn increment_copy_count(hash: &str) -> Result<EntryMetadata> {
-    let mut metadata = load_metadata(hash)?;
-    metadata.copy_count = metadata.copy_count.saturating_add(1);
-    let config = load_config()?;
-    let data_dir = ensure_data_dir(&config)?;
-    let item_dir = layout::item_dir(&data_dir, hash);
-    let metadata_path = item_dir.join("metadata.json");
-    fs::write(&metadata_path, serde_json::to_vec_pretty(&metadata)?)?;
+pub fn delete_all() -> Result<usize> {
+    let records = ordered_records()?;
+    for record in records.iter() {
+        delete_entry(&record.hash)?;
+    }
+    Ok(records.len())
+}
 
-    let record = SearchIndexRecord {
-        hash: metadata.hash.clone(),
-        last_seen: metadata.last_seen,
-        kind: metadata.kind.clone(),
-        copy_count: metadata.copy_count,
-        summary: metadata.summary.clone(),
-        search_text: metadata.search_text.clone(),
-        detected_formats: metadata.detected_formats.clone(),
-        byte_size: metadata.byte_size,
-        relative_path: metadata.relative_path.clone(),
-    };
-    let journal_entry = JournalEntry::from_record(&record);
-    mutate_index(|idx| {
-        idx.insert(record.hash.clone(), record);
-    });
-    append_journal(&journal_entry);
-    Ok(metadata)
+/// A small PNG version of an image item, generated once and then cached.
+pub fn thumbnail(metadata: &EntryMetadata) -> Result<Vec<u8>> {
+    const MAX_EDGE: u32 = 256;
+    let data_dir = data_dir()?;
+    let cached = layout::thumbnail_path(&data_dir, &metadata.hash);
+    if let Ok(bytes) = fs::read(&cached) {
+        return Ok(bytes);
+    }
+    let source = layout::item_dir(&data_dir, &metadata.hash)?.join("image__full.png");
+    let image = ImageReader::open(&source)
+        .and_then(ImageReader::with_guessed_format)
+        .with_context(|| format!("Failed to open {}", source.display()))?
+        .decode()
+        .context("Failed to decode the image")?;
+    let mut bytes = Cursor::new(Vec::new());
+    image
+        .thumbnail(MAX_EDGE, MAX_EDGE)
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .context("Failed to encode the thumbnail")?;
+    if let Some(parent) = cached.parent() {
+        layout::ensure_dir(parent)?;
+    }
+    layout::write_atomic(&cached, bytes.get_ref())?;
+    Ok(bytes.into_inner())
+}
+
+/// Merge the items of another data directory into this one, leaving the
+/// source as it is.
+pub fn import_dir(source: &Path) -> Result<MergeReport> {
+    let data_dir = data_dir()?;
+    ensure!(
+        source.canonicalize()? != data_dir.canonicalize()?,
+        "This is already the data directory"
+    );
+    let mut report = import_roots(source, &data_dir, Transfer::Copy)?;
+    if report.added + report.combined + report.failed == 0 {
+        // Not a data directory; it may still contain item folders.
+        report = import::merge_items(source, &data_dir, Transfer::Copy)?;
+    }
+    index::rebuild()?;
+    Ok(report)
+}
+
+/// Merge the places where a data directory keeps its items.
+fn import_roots(source: &Path, data_dir: &Path, transfer: Transfer) -> Result<MergeReport> {
+    let mut total = MergeReport::default();
+    let mut roots = layout::legacy_year_dirs(source);
+    roots.push(layout::objects_dir(source));
+    for root in roots.iter().filter(|root| root.is_dir()) {
+        let report = import::merge_items(root, data_dir, transfer)?;
+        total.added += report.added;
+        total.combined += report.combined;
+        total.failed += report.failed;
+        if transfer == Transfer::Move {
+            import::remove_empty_dirs(root);
+        }
+    }
+    Ok(total)
+}
+
+/// Move all items to `target`, merging them with any items already there.
+pub fn move_data_dir(target: &Path) -> Result<PathBuf> {
+    let current = data_dir()?;
+    let target = std::path::absolute(target)?;
+    ensure!(target != current, "Already stored in {}", current.display());
+    layout::ensure_dir(&target)?;
+
+    // Copy everything before switching over, and remove the originals only
+    // once the new location is in use.
+    let report = import_roots(&current, &target, Transfer::Copy)?;
+    ensure!(
+        report.failed == 0,
+        "{} items could not be copied; nothing was changed",
+        report.failed
+    );
+    set_data_dir(target.clone())?;
+    // Picks up items copied in the meantime. Whatever cannot be confirmed in
+    // the new location stays where it is.
+    import_roots(&current, &target, Transfer::Move)?;
+    index::rebuild()?;
+    let _ = fs::remove_dir_all(current.join("cache"));
+    let _ = fs::remove_file(layout::index_log_path(&current));
+    Ok(target)
+}
+
+/// Use `target` for the history from now on, without moving any items.
+pub fn use_data_dir(target: &Path) -> Result<PathBuf> {
+    set_data_dir(target.to_path_buf())?;
+    let data_dir = ensure_data_dir(&load_config()?)?;
+    index::load_index()?;
+    Ok(data_dir)
 }
 
 pub fn load_item_preview(metadata: &EntryMetadata) -> Result<ItemPreview> {
-    let config = load_config()?;
-    let data_dir = ensure_data_dir(&config)?;
-    let item_dir = data_dir.join(&metadata.relative_path);
+    let item_dir = item_dir(&metadata.hash)?;
 
     let mut files = Vec::new();
     if item_dir.exists() {
@@ -1297,7 +679,7 @@ pub fn human_size(bytes: u64) -> String {
 }
 
 fn truncate_for_preview(text: &str, max_len: usize) -> String {
-    let clean = text.trim().replace('\r', "");
+    let clean = collapse_whitespace(text);
     let char_count = clean.chars().count();
     if char_count > max_len {
         let truncated: String = clean.chars().take(max_len.saturating_sub(3)).collect();
@@ -1320,13 +702,15 @@ fn read_text_preview(path: &Path) -> Option<String> {
     if buffer.is_empty() {
         return None;
     }
-    String::from_utf8(buffer.clone()).ok().or_else(|| {
-        if buffer.iter().all(|b| b.is_ascii()) {
-            Some(String::from_utf8_lossy(&buffer).to_string())
-        } else {
-            None
+    // Reading a fixed amount can split the last character.
+    match std::str::from_utf8(&buffer) {
+        Ok(text) => Some(text.to_string()),
+        Err(error) if error.error_len().is_none() => {
+            buffer.truncate(error.valid_up_to());
+            String::from_utf8(buffer).ok()
         }
-    })
+        Err(_) => None,
+    }
 }
 
 pub fn narrowest_folder(paths: &[String]) -> Option<String> {

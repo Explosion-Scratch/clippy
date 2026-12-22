@@ -2,6 +2,7 @@ use crate::data::store::{
     human_size, narrowest_folder, preview_snippet, resolved_file_paths, saved_format_labels,
 };
 use crate::tui::state::AppState;
+use crate::util::text::{display_width, fit_width};
 use crate::util::time::format_human;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout};
@@ -14,21 +15,19 @@ pub fn draw_frame(frame: &mut Frame<'_>, state: &AppState) {
     let layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),
+            Constraint::Length(2),
             Constraint::Length(3),
             Constraint::Min(1),
-            Constraint::Length(1),
+            Constraint::Length(2),
         ])
         .split(frame.size());
 
-    let mut title = format!(
-        "get_clipboard v{} — {} items",
+    let title = format!(
+        "get_clipboard v{} — {}{} items",
         env!("CARGO_PKG_VERSION"),
-        state.items.len()
+        state.items.len(),
+        if state.has_more { "+" } else { "" }
     );
-    if state.loading {
-        title.push_str(" • searching…");
-    }
     let header = Paragraph::new(title)
         .block(Block::default().borders(Borders::BOTTOM))
         .style(Style::default().fg(Color::White));
@@ -75,40 +74,45 @@ pub fn draw_frame(frame: &mut Frame<'_>, state: &AppState) {
     frame.render_widget(footer, layout[3]);
 }
 
-fn list_state(selected: usize) -> ListState {
-    let mut state = ListState::default();
-    state.select(Some(selected));
-    state
-}
-
 fn render_list(frame: &mut Frame<'_>, state: &AppState, area: Rect) {
-    let list_width = area.width as usize;
-    let mut items = Vec::new();
-    for item in &state.items {
-        let offset_text = format!("#{:<4}", item.offset);
-        let type_text = item.kind.clone();
-        let base_width = offset_text.len() + type_text.len() + 4;
-        let available = list_width.saturating_sub(base_width + 2);
-        let summary = truncate_display(&item.summary, available);
-        let spans = vec![
-            Span::styled(offset_text, Style::default().fg(Color::DarkGray)),
-            Span::raw(" "),
-            Span::styled(summary, Style::default().fg(Color::White)),
-            Span::raw(" "),
-            Span::styled(type_text, Style::default().fg(Color::Blue)),
-        ];
-        items.push(ListItem::new(Line::from(spans)));
-    }
+    const HIGHLIGHT: &str = "› ";
+    // Everything in a row besides the summary: borders, marker, columns.
+    const NUMBER_WIDTH: usize = 6;
+    const KIND_WIDTH: usize = 5;
+    let summary_width =
+        usize::from(area.width).saturating_sub(2 + 2 + NUMBER_WIDTH + 1 + 1 + KIND_WIDTH);
 
-    let mut list_state = list_state(state.selected);
-    let list = List::new(items)
+    let rows: Vec<ListItem> = state
+        .items
+        .iter()
+        .map(|item| {
+            let summary = fit_width(item.summary(), summary_width);
+            let padding = summary_width.saturating_sub(display_width(&summary));
+            ListItem::new(Line::from(vec![
+                Span::styled(
+                    format!("{:>NUMBER_WIDTH$} ", item.offset),
+                    Style::default().fg(Color::DarkGray),
+                ),
+                Span::styled(summary, Style::default().fg(Color::White)),
+                Span::raw(" ".repeat(padding + 1)),
+                Span::styled(
+                    format!("{:>KIND_WIDTH$}", item.metadata.kind.as_str()),
+                    Style::default().fg(Color::Blue),
+                ),
+            ]))
+        })
+        .collect();
+
+    let list = List::new(rows)
         .block(Block::default().borders(Borders::ALL))
         .highlight_style(
             Style::default()
                 .bg(Color::DarkGray)
                 .add_modifier(Modifier::BOLD),
         )
-        .highlight_symbol("› ");
+        .highlight_symbol(HIGHLIGHT);
+    let mut list_state = ListState::default();
+    list_state.select((!state.items.is_empty()).then_some(state.selected));
     frame.render_stateful_widget(list, area, &mut list_state);
 }
 
@@ -131,7 +135,7 @@ fn render_preview(frame: &mut Frame<'_>, state: &AppState, area: Rect) {
     };
 
     let text_content = match &preview_state.content.text {
-        Some(text) if !text.is_empty() => text.clone(),
+        Some(text) if !text.is_empty() => printable(text),
         _ => preview_snippet(&preview_state.content, &selected.metadata),
     };
 
@@ -223,30 +227,12 @@ fn file_summary_line(
     ))
 }
 
-fn truncate_display(input: &str, max_len: usize) -> String {
-    if max_len == 0 {
-        return String::new();
-    }
-    let text = input.replace('\n', " ").replace('\r', " ");
-    let char_count = text.chars().count();
-    if char_count <= max_len {
-        return text;
-    }
-
-    let target = if max_len > 3 { max_len - 3 } else { max_len };
-    let mut truncated = String::new();
-    for (index, ch) in text.chars().enumerate() {
-        if index >= target {
-            break;
-        }
-        truncated.push(ch);
-    }
-    if max_len > 3 {
-        truncated.push_str("...");
-    }
-    truncated
+/// Tabs and escape sequences would corrupt the layout of the terminal.
+fn printable(text: &str) -> String {
+    text.replace('\t', "    ")
+        .replace(|c: char| c.is_control() && c != '\n', "")
 }
 
 fn default_status() -> String {
-    String::from("Enter copy • Shift+Enter copy+stay • Alt+Delete delete • Ctrl+C exit")
+    String::from("Enter copy • Shift+Enter copy and stay • Alt+Delete delete • Esc close")
 }

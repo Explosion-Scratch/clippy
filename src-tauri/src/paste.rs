@@ -1,73 +1,45 @@
+//! Presses Command-V in the app that has the focus.
+
+use crate::accessibility;
+use objc2_core_graphics::{
+    CGEvent, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation,
+};
+use std::time::Duration;
 use tauri::AppHandle;
 
-#[tauri::command]
-pub fn simulate_system_paste(app: AppHandle) -> Result<(), String> {
-    simulate_system_paste_internal(&app)
+const KEY_V: u16 = 0x09;
+const KEY_COMMAND: u16 = 0x37;
+/// Time for macOS to give the focus back to the previous app.
+const FOCUS_DELAY: Duration = Duration::from_millis(75);
+const KEY_DELAY: Duration = Duration::from_millis(5);
+
+pub async fn paste_into_active_app(app: &AppHandle) -> Result<(), String> {
+    if !accessibility::is_allowed() {
+        // The item is on the clipboard, so it can still be pasted by hand.
+        accessibility::request_if_needed(app);
+        return Ok(());
+    }
+    tokio::time::sleep(FOCUS_DELAY).await;
+    tauri::async_runtime::spawn_blocking(press_command_v)
+        .await
+        .map_err(|e| format!("Failed to paste: {e}"))?
 }
 
-/// Internal function to simulate system paste without Tauri command wrapper
-pub fn simulate_system_paste_internal(_app: &AppHandle) -> Result<(), String> {
-    println!("Simulating system paste...");
-    // Wait for window focus to switch back to target app
-    std::thread::sleep(std::time::Duration::from_millis(50));
-    #[cfg(target_os = "macos")]
-    {
-        // Use CGEvent for the most reliable and fastest keyboard simulation
-        use objc2_core_graphics::{
-            CGEvent, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation,
-        };
-
-        // Create an event source for keyboard events using HID system state
-        let event_source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
-            .ok_or("Failed to create CGEventSource")?;
-
-        // Create Command key down event (0x37 is left Command key)
-        let cmd_down_event = CGEvent::new_keyboard_event(
-            Some(&event_source),
-            0x37, // kVK_Command
-            true, // key down
-        )
-        .ok_or("Failed to create Command down event")?;
-
-        // Create V key down event (0x09 is V key)
-        let v_down_event = CGEvent::new_keyboard_event(
-            Some(&event_source),
-            0x09, // kVK_ANSI_V
-            true, // key down
-        )
-        .ok_or("Failed to create V down event")?;
-
-        // Create V key up event
-        let v_up_event = CGEvent::new_keyboard_event(
-            Some(&event_source),
-            0x09,  // kVK_ANSI_V
-            false, // key up
-        )
-        .ok_or("Failed to create V up event")?;
-
-        // Create Command key up event
-        let cmd_up_event = CGEvent::new_keyboard_event(
-            Some(&event_source),
-            0x37,  // kVK_Command
-            false, // key up
-        )
-        .ok_or("Failed to create Command up event")?;
-
-        // Set Command modifier flag on all events
-        let cmd_flags = CGEventFlags::MaskCommand;
-        CGEvent::set_flags(Some(&cmd_down_event), cmd_flags);
-        CGEvent::set_flags(Some(&v_down_event), cmd_flags);
-        CGEvent::set_flags(Some(&v_up_event), cmd_flags);
-        CGEvent::set_flags(Some(&cmd_up_event), cmd_flags);
-
-        // Post events to HID event tap with minimal timing
-        CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&cmd_down_event));
-        std::thread::sleep(std::time::Duration::from_micros(5000));
-        CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&v_down_event));
-        std::thread::sleep(std::time::Duration::from_micros(5000));
-        CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&v_up_event));
-        std::thread::sleep(std::time::Duration::from_micros(5000));
-        CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&cmd_up_event));
+fn press_command_v() -> Result<(), String> {
+    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
+        .ok_or("Failed to create an event source")?;
+    for (key, is_down) in [
+        (KEY_COMMAND, true),
+        (KEY_V, true),
+        (KEY_V, false),
+        (KEY_COMMAND, false),
+    ] {
+        let event = CGEvent::new_keyboard_event(Some(&source), key, is_down)
+            .ok_or("Failed to create a key event")?;
+        // Explicit flags, because keys of the shortcut may still be held down.
+        CGEvent::set_flags(Some(&event), CGEventFlags::MaskCommand);
+        CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
+        std::thread::sleep(KEY_DELAY);
     }
     Ok(())
 }

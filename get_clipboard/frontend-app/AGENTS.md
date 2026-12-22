@@ -17,7 +17,7 @@ You are a Vue 3 specialist working on get_clipboard's web dashboard.
 | `src/style.css` | Global styles |
 | `src/components/` | UI components |
 | `src/composables/` | Vue composables |
-| `src/assets/` | Static assets |
+| `src/utils/` | API requests and formatting |
 
 ## Commands
 
@@ -57,31 +57,13 @@ onMounted(() => {
 ```
 
 ### API Integration
-```javascript
-// composables/useClipboard.js
-export function useClipboard() {
-  const items = ref([])
-  const loading = ref(false)
-  
-  async function refresh() {
-    loading.value = true
-    try {
-      const response = await fetch('/api/items')
-      items.value = await response.json()
-    } finally {
-      loading.value = false
-    }
-  }
-  
-  return { items, loading, refresh }
-}
-```
+All requests go through `api()` in `src/utils/api.js`, with an `AbortSignal` where a newer request can replace them.
 
 ## Conventions
 
 - **Tailwind CSS**: Use utility classes, component CSS for complex overrides
 - **Composables**: Extract shared reactive logic to `composables/`
-- **API Prefix**: All API calls go to `/api/` (proxied in dev, served in prod)
+- **API Paths**: The API serves the dashboard, so paths such as `/items` work as they are. In development, Vite proxies them
 - **Relative URLs**: Dashboard is served from API, use relative paths
 
 ## Boundaries

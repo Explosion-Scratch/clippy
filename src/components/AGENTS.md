@@ -13,14 +13,13 @@ You are a Vue 3 component specialist working on Clippy's UI components.
 |-----------|---------|
 | `ClipboardManager.vue` | Main list view, search, keyboard navigation |
 | `Settings.vue` | App settings form |
-| `PreviewPane.vue` | Inline preview panel |
+| `PreviewPane.vue` | Shows one preview, used by `PreviewWindow.vue` |
 | `ClipboardItem.vue` | Individual item row with preview |
 | `Welcome.vue` | Onboarding wizard |
 | `ShortcutRecorder.vue` | Keyboard shortcut input |
 | `AccentColorPicker.vue` | Theme color selector |
 | `PreviewFooter.vue` | Preview panel footer with actions |
 | `PreviewWindow.vue` | Standalone preview window |
-| `InlinePreview.vue` | Simple inline preview component |
 
 ## Code Style
 
@@ -54,29 +53,14 @@ function handleKeydown(e) {
 }
 ```
 
-### Preview Pattern
-```vue
-<!-- Inline preview (PreviewPane) vs floating (PreviewWindow) -->
-<PreviewPane v-if="showInlinePreview" :item="selectedItem" />
-
-<!-- Floating preview managed by Tauri backend -->
-<script setup>
-import { invoke } from '@tauri-apps/api/core'
-
-async function showFloatingPreview(id) {
-  await invoke('preview_item', { id })
-}
-</script>
-```
-
 ## Conventions
 
 - **Large Components**: `ClipboardManager.vue` and `Settings.vue` are intentionally large; keep logic there rather than over-fragmenting
-- **Preview Architecture**: `PreviewPane` is inline, `PreviewWindow` is a separate Tauri window
+- **Preview Architecture**: `PreviewWindow` is the content of a separate Tauri window and renders `PreviewPane`
 - **Keyboard First**: All major actions must have keyboard shortcuts
 - **Theming**: Use LESS variables that reference CSS custom properties
 - **Event-Driven Sync**: Use `listen` from `@tauri-apps/api/event` to keep UI in sync with backend state rather than polling.
-- **Focus Management**: Reset UI state (search, selection) when the window gains focus to provide a fresh starting point.
+- **Focus Management**: Reset search, selection and scroll position on `window-shown`.
 
 ## Boundaries
 

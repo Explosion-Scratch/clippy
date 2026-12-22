@@ -31,8 +31,8 @@ bun run tauri build     # Production Tauri build
 bun run tauri dev       # Development with hot reload
 
 # get_clipboard CLI (after build)
-./target/release/get_clipboard list    # List clipboard items
-./target/release/get_clipboard serve   # Start API server (port 3016)
+./target/release/get_clipboard history # List clipboard items
+./target/release/get_clipboard api     # Start API server (port 3016)
 ```
 
 ## Code Style
@@ -71,10 +71,10 @@ await invoke('get_items').then(data => items.value = data)
 ## Conventions
 
 - **Sidecar Pattern**: `get_clipboard` runs as a separate process; Tauri communicates via local HTTP API on port 3016
-- **FS-Based Storage**: Items stored in `~/Library/Application Support/com.clipboard/data/` with hash-based directory nesting
+- **FS-Based Storage**: Items stored in `~/Library/Application Support/com.clippy.get_clipboard/objects/` with hash-based directory nesting. `index.log` next to it is a search index that can be rebuilt
 - **Version Sync**: Use `just increment-version` to update versions across `tauri.conf.json`, `Cargo.toml`, and `package.json`
 - **macOS Native**: Use vibrancy, transparency, and hidden title bars for native feel
-- **Event-Driven Sync**: Favor event-based updates (e.g., `listen('clipboard-changed')`) over polling for state synchronization between backend and frontend.
+- **Event-Driven Sync**: Favor event-based updates (`listen('clipboard-changed')` in the app, `GET /changes` in the dashboard) over polling for state synchronization between backend and frontend.
 
 ## Boundaries
 

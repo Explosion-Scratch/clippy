@@ -5,6 +5,7 @@ use serde_json::json;
 
 use crate::clipboard::snapshot::{ClipboardSnapshot, FileOutput, truncate_summary};
 use crate::data::model::EntryKind;
+use crate::util::text::strip_html;
 
 use super::{
     ClipboardJsonFormat, ClipboardPlugin, DisplayContent, PluginCapture, PluginContext,
@@ -55,7 +56,7 @@ impl ClipboardPlugin for HtmlPlugin {
             bytes: html.clone().into_bytes(),
         }];
 
-        let summary = truncate_summary(html);
+        let summary = summarize(html);
 
         Some(PluginCapture {
             plugin_id: self.id(),
@@ -63,7 +64,6 @@ impl ClipboardPlugin for HtmlPlugin {
             entry_kind: self.entry_kind(),
             priority: self.priority(),
             summary: Some(summary.clone()),
-            search_text: Some(html.clone()),
             files,
             metadata: json!({
                 "length": html.chars().count(),
@@ -76,9 +76,9 @@ impl ClipboardPlugin for HtmlPlugin {
     fn to_clipboard_items(
         &self,
         ctx: &PluginContext<'_>,
-    ) -> Result<Vec<clipboard_rs::common::ClipboardContent>> {
+    ) -> Result<Vec<crate::clipboard::mac::ClipboardContent>> {
         let html = read_html(ctx)?;
-        Ok(vec![clipboard_rs::common::ClipboardContent::Html(html)])
+        Ok(vec![crate::clipboard::mac::ClipboardContent::Html(html)])
     }
 
     fn display_content(&self, ctx: &PluginContext<'_>) -> Result<DisplayContent> {
@@ -101,7 +101,7 @@ impl ClipboardPlugin for HtmlPlugin {
             bytes: html.clone().into_bytes(),
         }];
 
-        let summary = truncate_summary(&html);
+        let summary = summarize(&html);
 
         let mut capture = PluginCapture {
             plugin_id: self.id(),
@@ -109,7 +109,6 @@ impl ClipboardPlugin for HtmlPlugin {
             entry_kind: self.entry_kind(),
             priority: self.priority(),
             summary: Some(summary.clone()),
-            search_text: Some(html.clone()),
             files,
             metadata: json!({
                 "length": html.chars().count(),
@@ -121,7 +120,7 @@ impl ClipboardPlugin for HtmlPlugin {
 
         Ok(PluginImport {
             capture,
-            clipboard_contents: vec![clipboard_rs::common::ClipboardContent::Html(html)],
+            clipboard_contents: vec![crate::clipboard::mac::ClipboardContent::Html(html)],
         })
     }
 
@@ -139,6 +138,12 @@ impl ClipboardPlugin for HtmlPlugin {
             "content": html_content
         }))
     }
+}
+
+/// The visible text, or the markup itself when there is none.
+fn summarize(html: &str) -> String {
+    let text = strip_html(html);
+    truncate_summary(if text.is_empty() { html } else { &text })
 }
 
 fn read_html(ctx: &PluginContext<'_>) -> Result<String> {

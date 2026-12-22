@@ -1,10 +1,8 @@
 use std::fs;
-use std::io::{Cursor, Write};
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use image::ImageFormat;
 use serde_json::json;
 
 use crate::clipboard::snapshot::{ClipboardSnapshot, FileOutput, human_kb, mime_for_extension};
@@ -14,8 +12,9 @@ use super::{
     ClipboardJsonFormat, ClipboardPlugin, DisplayContent, ImageDisplay, PluginCapture,
     PluginContext, PluginImport, StoredFile,
 };
-use clipboard_rs::common::{ClipboardContent, RustImage, RustImageData};
-use tempfile::NamedTempFile;
+use crate::clipboard::mac::{ClipboardContent, convert_to_png};
+
+const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
 pub static IMAGE_PLUGIN: &ImagePlugin = &ImagePlugin;
 
@@ -55,9 +54,7 @@ impl ClipboardPlugin for ImagePlugin {
         let reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
             .with_guessed_format()
             .ok()?;
-        let decoded = reader.decode().ok()?;
-        let width = decoded.width();
-        let height = decoded.height();
+        let (width, height) = reader.into_dimensions().ok()?;
 
         let mime = snapshot
             .image_mime
@@ -82,7 +79,6 @@ impl ClipboardPlugin for ImagePlugin {
                 human_kb(bytes.len() as u64),
                 mime
             )),
-            search_text: None,
             files,
             metadata: json!({
                 "width": width,
@@ -97,9 +93,7 @@ impl ClipboardPlugin for ImagePlugin {
 
     fn to_clipboard_items(&self, ctx: &PluginContext<'_>) -> Result<Vec<ClipboardContent>> {
         let file = primary_file(ctx)?;
-        let image_data = RustImageData::from_path(file.path.to_string_lossy().as_ref())
-            .map_err(|e| anyhow!("Failed to load stored image: {e}"))?;
-        Ok(vec![ClipboardContent::Image(image_data)])
+        Ok(vec![ClipboardContent::Png(file.read_bytes()?)])
     }
 
     fn display_content(&self, ctx: &PluginContext<'_>) -> Result<DisplayContent> {
@@ -136,40 +130,15 @@ impl ClipboardPlugin for ImagePlugin {
             .ok_or_else(|| anyhow!("image plugin expects data URL string"))?;
 
         let (source_mime, raw_bytes) = decode_data_url(&data_url)?;
-        let reader = image::ImageReader::new(Cursor::new(&raw_bytes))
-            .with_guessed_format()
-            .map_err(|err| anyhow!("Failed to read image data: {err}"))?;
-        let decoded = reader
-            .decode()
-            .map_err(|err| anyhow!("Failed to decode image data: {err}"))?;
-        let width = decoded.width();
-        let height = decoded.height();
-
-        let png_bytes = if source_mime == "image/png" {
-            raw_bytes.clone()
+        let png_bytes = if raw_bytes.starts_with(PNG_SIGNATURE) {
+            raw_bytes
         } else {
-            let mut cursor = Cursor::new(Vec::new());
-            decoded
-                .write_to(&mut cursor, ImageFormat::Png)
-                .map_err(|err| anyhow!("Failed to convert image to PNG: {err}"))?;
-            cursor.into_inner()
+            convert_to_png(&raw_bytes)?
         };
+        // Decoding everything makes sure that the image is not damaged.
+        let decoded = image::load_from_memory(&png_bytes).context("Failed to decode the image")?;
+        let (width, height) = (decoded.width(), decoded.height());
         let png_size = png_bytes.len();
-
-        let mut temp_file = NamedTempFile::with_suffix(".png")
-            .map_err(|err| anyhow!("Failed to create temporary file: {err}"))?;
-        temp_file
-            .write_all(&png_bytes)
-            .map_err(|err| anyhow!("Failed to write temporary image file: {err}"))?;
-        temp_file
-            .flush()
-            .map_err(|err| anyhow!("Failed to flush temporary image file: {err}"))?;
-        let path_string = temp_file.path().to_string_lossy().to_string();
-        let image_data = RustImageData::from_path(path_string.as_ref())
-            .map_err(|err| anyhow!("Failed to prepare clipboard image: {err}"))?;
-        temp_file
-            .close()
-            .map_err(|err| anyhow!("Failed to remove temporary image file: {err}"))?;
 
         let stored_mime = "image/png";
         let summary = Some(format!(
@@ -191,7 +160,6 @@ impl ClipboardPlugin for ImagePlugin {
             entry_kind: self.entry_kind(),
             priority: self.priority(),
             summary,
-            search_text: None,
             files,
             metadata: json!({
                 "width": width,
@@ -204,13 +172,9 @@ impl ClipboardPlugin for ImagePlugin {
         };
         capture.finalize_metadata();
 
-        let mut clipboard_contents = Vec::new();
-        clipboard_contents.push(ClipboardContent::Image(image_data));
-        clipboard_contents.push(ClipboardContent::Other("public.png".into(), png_bytes));
-
         Ok(PluginImport {
             capture,
-            clipboard_contents,
+            clipboard_contents: vec![ClipboardContent::Png(png_bytes)],
         })
     }
 

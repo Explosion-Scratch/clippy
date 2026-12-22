@@ -1,24 +1,13 @@
 <script setup>
-import { ref, onMounted, onUnmounted, defineProps, defineEmits, watch } from 'vue';
+import { computed, onUnmounted, ref } from 'vue';
+import { invoke } from '@tauri-apps/api/core';
 
-const props = defineProps({
-  modelValue: {
-    type: String,
-    default: 'Control+P'
-  },
-  showLabel: {
-    type: Boolean,
-    default: false
-  },
-  compact: {
-    type: Boolean,
-    default: false
-  }
-});
+const shortcut = defineModel({ type: String, required: true });
+defineProps({ compact: { type: Boolean, default: false } });
 
-const emit = defineEmits(['update:modelValue', 'change', 'recording']);
+/** Emitted with the new shortcut after it was recorded. */
+const emit = defineEmits(['change']);
 
-const displayShortcut = ref('');
 const isRecording = ref(false);
 
 const modifierMap = {
@@ -38,18 +27,7 @@ const keyDisplayMap = {
   Delete: '⌦',
   Enter: '↵',
   Tab: '⇥',
-  Space: 'Space',
-  '.': '.',
-  ',': ',',
-  '/': '/',
-  '\\': '\\',
-  '[': '[',
-  ']': ']',
-  ';': ';',
-  "'": "'",
-  '`': '`',
-  '-': '-',
-  '=': '='
+  Space: 'Space'
 };
 
 const codeToKeyMap = {
@@ -75,81 +53,60 @@ const codeToKeyMap = {
   Minus: '-', Equal: '='
 };
 
-function formatShortcutDisplay(shortcutStr) {
-  const parts = shortcutStr.split('+');
-  return parts.map(part => {
-    if (modifierMap[part]) return modifierMap[part];
-    if (keyDisplayMap[part]) return keyDisplayMap[part];
-    return part.length === 1 ? part.toUpperCase() : part;
-  }).join('');
-}
+const MODIFIER_KEYS = ['Control', 'Alt', 'Shift', 'Meta'];
 
-function formatShortcutInternal(e) {
-  const parts = [];
-  if (e.ctrlKey) parts.push('Control');
-  if (e.altKey) parts.push('Alt');
-  if (e.shiftKey) parts.push('Shift');
-  if (e.metaKey) parts.push('Meta');
-  
-  const keyFromCode = codeToKeyMap[e.code];
-  if (keyFromCode && !['ControlLeft', 'ControlRight', 'AltLeft', 'AltRight', 'ShiftLeft', 'ShiftRight', 'MetaLeft', 'MetaRight'].includes(e.code)) {
-    parts.push(keyFromCode);
-  }
-  
-  return parts.join('+');
+const displayShortcut = computed(() =>
+  shortcut.value.split('+').map(part => modifierMap[part] ?? keyDisplayMap[part] ?? part).join('')
+);
+
+/** The current shortcut must not open the clipboard window while recording. */
+function setShortcutActive(active) {
+  invoke('set_shortcut_active', { active }).catch(error => {
+    console.error('Failed to pause or resume the shortcut:', error);
+  });
 }
 
 function handleKeyDown(e) {
-  if (!isRecording.value) return;
-  
   e.preventDefault();
   e.stopPropagation();
-  
+  if (e.repeat) return;
+
   if (e.code === 'Escape') {
-    cancelRecording();
+    stopRecording();
     return;
   }
-  
-  if (['ControlLeft', 'ControlRight', 'AltLeft', 'AltRight', 'ShiftLeft', 'ShiftRight', 'MetaLeft', 'MetaRight'].includes(e.code)) {
-    return;
-  }
-  
-  const formatted = formatShortcutInternal(e);
-  if (formatted.includes('+')) {
-    displayShortcut.value = formatShortcutDisplay(formatted);
-    isRecording.value = false;
-    emit('recording', false);
-    document.removeEventListener('keydown', handleKeyDown);
-    emit('update:modelValue', formatted);
-    emit('change', formatted);
-  }
+
+  const pressed = [e.ctrlKey, e.altKey, e.shiftKey, e.metaKey];
+  const modifiers = MODIFIER_KEYS.filter((_, index) => pressed[index]);
+  const key = codeToKeyMap[e.code];
+  // With only Shift, the shortcut would make it impossible to type the key.
+  if (!key || modifiers.length === 0 || modifiers.join() === 'Shift') return;
+
+  isRecording.value = false;
+  document.removeEventListener('keydown', handleKeyDown, true);
+  shortcut.value = [...modifiers, key].join('+');
+  emit('change', shortcut.value);
 }
 
 function startRecording() {
+  if (isRecording.value) return;
   isRecording.value = true;
-  emit('recording', true);
-  document.addEventListener('keydown', handleKeyDown);
+  setShortcutActive(false);
+  document.addEventListener('keydown', handleKeyDown, true);
 }
 
-function cancelRecording() {
+function stopRecording() {
+  if (!isRecording.value) return;
   isRecording.value = false;
-  emit('recording', false);
-  document.removeEventListener('keydown', handleKeyDown);
+  document.removeEventListener('keydown', handleKeyDown, true);
+  setShortcutActive(true);
 }
 
-watch(() => props.modelValue, (newVal) => {
-  displayShortcut.value = formatShortcutDisplay(newVal);
-}, { immediate: true });
-
-onUnmounted(() => {
-  document.removeEventListener('keydown', handleKeyDown);
-});
+onUnmounted(stopRecording);
 </script>
 
 <template>
   <div class="shortcut-recorder" :class="{ compact }">
-    <label v-if="showLabel" class="label">Keyboard Shortcut</label>
-    
     <div class="shortcut-row">
       <div 
         class="shortcut-display" 
@@ -163,7 +120,7 @@ onUnmounted(() => {
       <button 
         v-if="isRecording" 
         class="btn cancel"
-        @click="cancelRecording"
+        @click="stopRecording"
       >
         Cancel
       </button>
@@ -180,13 +137,6 @@ onUnmounted(() => {
 
 <style lang="less" scoped>
 .shortcut-recorder {
-  .label {
-    display: block;
-    font-size: 11px;
-    color: var(--text-secondary);
-    margin-bottom: 6px;
-  }
-  
   .shortcut-row {
     display: flex;
     align-items: center;

@@ -2,6 +2,8 @@
 <html>
 
 <head>
+    <!-- Copied markup may contain scripts. Only those with the nonce run. -->
+    <meta http-equiv="Content-Security-Policy" content="script-src 'nonce-{{nonce}}'">
     <style>
         {{>style.css}}
     </style>
@@ -36,11 +38,14 @@
                     </div>
                 {{else}}
                     <div class="text-content">{{{content}}}</div>
+                    {{#if is_truncated}}
+                    <div class="truncation-note">Only the beginning of this item is shown.</div>
+                    {{/if}}
                 {{/if}}
             {{/if}}
         {{/if}}
     </div>
-    <script>
+    <script nonce="{{nonce}}">
         {{> base_iframe.js }}
     </script>
     <style>
@@ -51,6 +56,12 @@
             font-size: 0.75rem;
             line-height: 1.625;
             color: var(--text-primary);
+        }
+
+        .truncation-note {
+            margin-top: 12px;
+            font-size: 11px;
+            color: var(--text-tertiary);
         }
 
         .svg-content {
@@ -102,9 +113,6 @@
             background-size: cover;
             background-position: center;
             border-radius: 5px;
-        }
-        .link-preview:is(compact *){
-            height: 60px;
         }
 
         .link-preview-info {

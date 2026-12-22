@@ -1,22 +1,12 @@
 <script setup>
-import { ref, computed, onMounted } from 'vue';
+import { computed } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
+import { applyAccentColor, DEFAULT_ACCENT } from '../utils/accent';
 
-const props = defineProps({
-  modelValue: {
-    type: String,
-    default: '#20b2aa'
-  },
-  compact: {
-    type: Boolean,
-    default: false
-  }
-});
-
-const emit = defineEmits(['update:modelValue', 'change']);
+const accentColor = defineModel({ type: String, default: DEFAULT_ACCENT });
 
 const ACCENT_COLORS = [
-  { name: 'Teal', hex: '#20b2aa' },
+  { name: 'Teal', hex: DEFAULT_ACCENT },
   { name: 'Blue', hex: '#3b82f6' },
   { name: 'Purple', hex: '#8b5cf6' },
   { name: 'Pink', hex: '#ec4899' },
@@ -25,68 +15,38 @@ const ACCENT_COLORS = [
   { name: 'Red', hex: '#ef4444' },
 ];
 
-const isCustomColor = computed(() => !ACCENT_COLORS.some(c => c.hex === props.modelValue));
-
-function hexToRgba(hex, alpha) {
-  const r = parseInt(hex.slice(1, 3), 16);
-  const g = parseInt(hex.slice(3, 5), 16);
-  const b = parseInt(hex.slice(5, 7), 16);
-  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
-}
-
-function applyAccentColor(hex) {
-  document.documentElement.style.setProperty('--accent', hex);
-  document.documentElement.style.setProperty('--accent-transparent', hexToRgba(hex, 0.25));
-}
+const isCustomColor = computed(() => !ACCENT_COLORS.some(c => c.hex === accentColor.value));
 
 async function selectColor(hex) {
-  applyAccentColor(hex);
-  emit('update:modelValue', hex);
-  emit('change', hex);
-  
+  accentColor.value = hex;
   try {
-    const settings = await invoke('get_settings');
-    await invoke('set_settings', {
-      settings: {
-        ...settings,
-        accent_color: hex
-      }
-    });
+    await invoke('set_accent_color', { color: hex });
   } catch (error) {
-    console.error('Failed to save accent color:', error);
+    console.error('Failed to save the accent color:', error);
   }
 }
-
-function onCustomColorInput(event) {
-  selectColor(event.target.value);
-}
-
-onMounted(() => {
-  if (props.modelValue) {
-    applyAccentColor(props.modelValue);
-  }
-});
 </script>
 
 <template>
-  <div class="color-picker" :class="{ compact }">
+  <div class="color-picker">
     <button
       v-for="color in ACCENT_COLORS"
       :key="color.hex"
       class="color-swatch"
-      :class="{ selected: modelValue === color.hex }"
+      :class="{ selected: accentColor === color.hex }"
       :style="{ backgroundColor: color.hex }"
       :title="color.name"
       @click="selectColor(color.hex)"
     >
-      <span v-if="modelValue === color.hex" class="checkmark">✓</span>
+      <span v-if="accentColor === color.hex" class="checkmark">✓</span>
     </button>
     
     <label class="color-swatch custom" :class="{ selected: isCustomColor }" title="Custom color">
       <input 
         type="color" 
-        :value="modelValue" 
-        @input="onCustomColorInput"
+        :value="accentColor"
+        @input="applyAccentColor($event.target.value)"
+        @change="selectColor($event.target.value)"
         class="color-input"
       />
       <svg v-if="!isCustomColor" class="eyedropper-icon" xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -104,24 +64,6 @@ onMounted(() => {
   display: flex;
   gap: 8px;
   flex-wrap: wrap;
-  
-  &.compact {
-    gap: 6px;
-    
-    .color-swatch {
-      width: 24px;
-      height: 24px;
-      
-      .checkmark {
-        font-size: 10px;
-      }
-      
-      .eyedropper-icon {
-        width: 10px;
-        height: 10px;
-      }
-    }
-  }
   
   .color-swatch {
     width: 28px;

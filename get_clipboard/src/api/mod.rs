@@ -1,98 +1,126 @@
+//! HTTP API for the app, the dashboard and scripts. Only reachable from this Mac.
+
+mod changes;
+mod guard;
+
 use axum::{
     Json, Router,
-    body::Body,
-    extract::{Path, Path as AxumPath, Query},
+    extract::{Path, Query},
     http::{StatusCode, header},
+    middleware,
     response::{IntoResponse, Response},
-    routing::{delete as axum_delete, get, post},
+    routing::{get, post},
 };
 use include_dir::{Dir, include_dir};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{LazyLock, OnceLock};
 
+use anyhow::{Context, Result};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use handlebars::Handlebars;
-use once_cell::sync::Lazy;
-use anyhow::Result;
 
 use crate::clipboard::plugins;
-use crate::config::io::{
-    move_data_dir as config_move_data_dir, set_data_dir as config_set_data_dir,
-};
-use crate::config::{ensure_data_dir, load_config};
-use crate::data::SearchIndex;
-use crate::data::model::{EntryMetadata, SearchIndexRecord};
-use crate::data::store::{
-    copy_by_selector, copy_json_item, delete_entry, increment_copy_count, load_history_items,
-    load_index, load_metadata, refresh_index, store_json_item,
-};
-use crate::search::SearchOptions;
+use crate::data::index;
+use crate::data::model::{EntryKind, EntryMetadata};
+use crate::data::stats::{self, Stats};
+use crate::data::store::{self, HistoryItem, Located};
+use crate::search::{SearchOptions, SelectionFilter, SortDirection, SortOrder};
+use crate::util::cancel::CancelFlag;
 use crate::util::paste;
-use crate::util::time::format_iso;
+use crate::util::text::clip_chars;
+use crate::util::time::{Date, format_iso, now, parse_day, to_local};
 
 use tokio::net::TcpListener;
+
+/// Large enough for exports that contain many images.
+const MAX_BODY_BYTES: usize = 4 * 1024 * 1024 * 1024;
+const DEFAULT_SEARCH_COUNT: usize = 50;
 
 const API_DOCS: &str = include_str!("../../API.md");
 
 static FRONTEND_DIST: Dir = include_dir!("$CARGO_MANIFEST_DIR/frontend-dist");
 static TEMPLATES: Dir = include_dir!("$CARGO_MANIFEST_DIR/templates");
 
-static HANDLEBARS: Lazy<Handlebars<'static>> = Lazy::new(|| {
+static HANDLEBARS: LazyLock<Handlebars<'static>> = LazyLock::new(|| {
     let mut hb = Handlebars::new();
     for file in TEMPLATES.files() {
-        if let Some(name) = file.path().to_str() {
-             if let Ok(content) = std::str::from_utf8(file.contents()) {
-                 let _ = hb.register_template_string(name, content);
-                 let _ = hb.register_partial(name, content);
-             }
+        if let (Some(name), Some(content)) = (file.path().to_str(), file.contents_utf8()) {
+            if name.ends_with(".hbs") {
+                let _ = hb.register_template_string(name, content);
+            } else {
+                let _ = hb.register_partial(name, content);
+            }
         }
     }
     hb
 });
 
-
-
-static API_START_TIME: OnceLock<u64> = OnceLock::new();
+static API_START_TIME: OnceLock<i64> = OnceLock::new();
 static API_PORT: OnceLock<u16> = OnceLock::new();
 
-pub async fn serve(port: u16) -> Result<()> {
-    refresh_index()?;
+/// Serve until the process is stopped or, with `exit_with_parent`, until the
+/// app that started it is gone.
+pub async fn serve(port: u16, exit_with_parent: bool) -> Result<()> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    println!("API listening on http://{}", addr);
-    println!("Dashboard available at http://{}/dashboard", addr);
-
-    let start_time = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    let _ = API_START_TIME.set(start_time);
+    let listener = TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("Failed to listen on {addr}"))?;
+    println!("API listening on http://{addr}");
+    println!("Dashboard available at http://{addr}/dashboard");
+    let _ = API_START_TIME.set(now().unix_timestamp());
     let _ = API_PORT.set(port);
 
-    // Note: Watcher is now run separately via 'get_clipboard watch' command
+    // The first start after an update may have to migrate the history, so the
+    // API answers right away and requests wait for the index if necessary.
+    tokio::task::spawn_blocking(|| {
+        if let Err(error) = index::reconcile() {
+            eprintln!("Failed to prepare the history: {error:#}");
+        }
+    });
+    changes::start();
+    if exit_with_parent {
+        std::thread::spawn(wait_for_parent);
+    }
 
-    let app = router();
-    let listener = TcpListener::bind(addr).await?;
-    axum::serve(listener, app.into_make_service()).await?;
+    axum::serve(listener, router().into_make_service()).await?;
     Ok(())
+}
+
+/// The app keeps the standard input of its API process open. It closes when
+/// the app quits, however that happens.
+fn wait_for_parent() {
+    let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+    std::process::exit(0);
 }
 
 fn router() -> Router {
     Router::new()
         .route("/", get(get_docs))
         .route("/version", get(get_version))
-        .route("/dashboard", get(serve_dashboard_index))
-        .route("/dashboard/", get(serve_dashboard_index))
-        .route("/dashboard/*path", get(serve_dashboard))
-        .route("/items", get(get_items))
+        .route("/dashboard", get(|| async { dashboard_file("index.html") }))
+        .route(
+            "/dashboard/",
+            get(|| async { dashboard_file("index.html") }),
+        )
+        .route(
+            "/dashboard/*path",
+            get(|Path(path): Path<String>| async move { dashboard_file(&path) }),
+        )
+        .route("/items", get(get_items).delete(delete_all_items))
         .route("/item/:selector/data", get(get_item_data))
         .route("/item/:selector/text", get(get_item_text))
         .route(
             "/item/:selector",
-            get(get_item).delete(axum_delete(delete_item)).put(put_item).patch(patch_item),
+            get(get_item)
+                .delete(delete_item)
+                .put(put_item)
+                .patch(patch_item),
         )
         .route("/item/:selector/preview", get(preview_item))
         .route("/item/:selector/copy", post(copy_item))
@@ -102,132 +130,190 @@ fn router() -> Router {
         .route("/search", get(search_items))
         .route("/stats", get(get_stats))
         .route("/mtime", get(get_mtime))
+        .route("/changes", get(changes::wait_for_change))
         .route("/dir", get(get_dir).post(update_dir))
         .route("/copy", post(copy_payload))
         .route("/save", post(save_payload))
         .route("/export", get(export_items))
         .route("/import", post(import_items))
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(middleware::from_fn(guard::reject_foreign_requests))
+}
+
+/// Run blocking work outside the async runtime. When the client disconnects,
+/// axum drops the handler, which drops the guard and cancels the work.
+async fn run<R: Send + 'static>(
+    work: impl FnOnce(&CancelFlag) -> Result<R, ApiError> + Send + 'static,
+) -> Result<R, ApiError> {
+    let cancel = CancelFlag::default();
+    let _guard = cancel.cancel_on_drop();
+    tokio::task::spawn_blocking(move || {
+        // It may have waited in the queue for longer than the client did.
+        cancel.check()?;
+        work(&cancel)
+    })
+    .await
+    .context("The request was interrupted")?
 }
 
 async fn get_docs() -> impl IntoResponse {
-    let port = API_PORT.get().copied().unwrap_or(3000);
-    let url = format!("http://127.0.0.1:{}", port);
-    let docs = API_DOCS.replace("{{URL}}", &url);
-    (
-        StatusCode::OK,
-        [("Content-Type", "text/plain; charset=utf-8")],
-        docs,
-    )
+    let port = API_PORT.get().copied().unwrap_or(3016);
+    let docs = API_DOCS.replace("{{URL}}", &format!("http://127.0.0.1:{port}"));
+    ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], docs)
 }
 
-async fn serve_dashboard_index() -> impl IntoResponse {
-    serve_dashboard_file("index.html".to_string()).await
-}
-
-async fn serve_dashboard(AxumPath(path): AxumPath<String>) -> impl IntoResponse {
-    serve_dashboard_file(path).await
-}
-
-async fn serve_dashboard_file(path: String) -> impl IntoResponse + use<> {
-    let file_path = if path.is_empty() || path == "/" {
-        "index.html"
-    } else {
-        path.strip_prefix('/').unwrap_or(path.as_str())
+fn dashboard_file(path: &str) -> Response {
+    let Some(file) = FRONTEND_DIST.get_file(path) else {
+        return (StatusCode::NOT_FOUND, "File not found").into_response();
     };
+    let mime = mime_guess::from_path(path).first_or_octet_stream();
+    ([(header::CONTENT_TYPE, mime.to_string())], file.contents()).into_response()
+}
 
-    if let Some(file) = FRONTEND_DIST.get_file(file_path) {
-        let content = file.contents();
-        let mime_type = mime_guess::from_path(file_path)
-            .first_or_octet_stream()
-            .to_string();
+#[derive(Debug, Deserialize)]
+struct ItemsQuery {
+    ids: Option<String>,
+    #[serde(flatten)]
+    list: ListQuery,
+}
 
-        return Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, mime_type)
-            .body(Body::from(content.to_vec()))
-            .unwrap();
+/// Values stay strings here because flattened query parameters lose their type.
+#[derive(Debug, Default, Deserialize)]
+struct ListQuery {
+    query: Option<String>,
+    offset: Option<String>,
+    count: Option<String>,
+    formats: Option<String>,
+    sort: Option<String>,
+    order: Option<String>,
+    /// Only items that were new between these days, for example `2026-05-31`.
+    added_from: Option<String>,
+    added_to: Option<String>,
+    /// Return thumbnails and text excerpts instead of full contents.
+    compact: Option<String>,
+}
+
+impl ListQuery {
+    fn number(value: Option<&String>, name: &str) -> Result<Option<usize>, ApiError> {
+        value
+            .map(|value| value.parse())
+            .transpose()
+            .map_err(|_| ApiError::BadRequest(format!("{name} must be a number")))
     }
 
-    if file_path == "index.html" || file_path.ends_with(".html") {
-        if let Some(index_file) = FRONTEND_DIST.get_file("index.html") {
-            let content = index_file.contents();
-            return Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, "text/html")
-                .body(Body::from(content.to_vec()))
-                .unwrap();
+    fn added(&self) -> Result<Option<(Date, Date)>, ApiError> {
+        let day = |value: Option<&String>| {
+            value
+                .map(|value| parse_day(value))
+                .transpose()
+                .map_err(|error| ApiError::BadRequest(format!("{error:#}")))
+        };
+        let from = day(self.added_from.as_ref())?;
+        let to = day(self.added_to.as_ref())?;
+        Ok((from.is_some() || to.is_some())
+            .then(|| (from.unwrap_or(Date::MIN), to.unwrap_or(Date::MAX))))
+    }
+
+    fn is_compact(&self) -> bool {
+        self.compact.as_deref() == Some("true")
+    }
+
+    fn options(&self) -> Result<SearchOptions, ApiError> {
+        let query = self.query.as_deref().unwrap_or_default();
+        let (query, regex, mut filter) = crate::search::parse_search_query(query, false);
+        add_formats(&mut filter, self.formats.as_deref());
+        Ok(SearchOptions {
+            query: Some(query),
+            regex,
+            filter,
+            offset: Self::number(self.offset.as_ref(), "offset")?.unwrap_or(0),
+            limit: Self::number(self.count.as_ref(), "count")?,
+            added: self.added()?,
+            sort: match self.sort.as_deref() {
+                Some("copies") => SortOrder::Copies,
+                Some("type") => SortOrder::Type,
+                Some("relevance") => SortOrder::Relevance,
+                _ => SortOrder::Date,
+            },
+            order: match self.order.as_deref() {
+                Some("asc" | "ascending") => SortDirection::Asc,
+                _ => SortDirection::Desc,
+            },
+            ..Default::default()
+        })
+    }
+}
+
+fn add_formats(filter: &mut SelectionFilter, formats: Option<&str>) {
+    for format in formats.unwrap_or_default().split(',').map(str::trim) {
+        match format.to_lowercase().as_str() {
+            "" => {}
+            "text" => filter.include_text = true,
+            "image" => filter.include_image = true,
+            "file" | "files" => filter.include_file = true,
+            "html" => filter.include_html = true,
+            other => filter.include_formats.push(other.to_string()),
         }
     }
-
-    Response::builder()
-        .status(StatusCode::NOT_FOUND)
-        .body(Body::from("File not found"))
-        .unwrap()
 }
 
 async fn get_items(
     Query(params): Query<ItemsQuery>,
 ) -> Result<Json<Vec<plugins::ClipboardJsonItem>>, ApiError> {
-    let index = load_index().map_err(ApiError::from)?;
-    let data_dir = data_dir_path().map_err(ApiError::from)?;
-
-    if let Some(ids) = params.ids.as_ref() {
-        let selectors: Vec<_> = ids
-            .split(',')
-            .map(|raw| raw.trim())
-            .filter(|value| !value.is_empty())
-            .map(Selector::parse)
-            .collect();
-        return items_by_selectors(&index, &data_dir, selectors);
+    if let Some(ids) = params.ids {
+        let compact = params.list.is_compact();
+        return run(move |cancel| {
+            ids.split(',')
+                .map(str::trim)
+                .filter(|selector| !selector.is_empty())
+                .map(|selector| {
+                    cancel.check()?;
+                    let located = locate(selector, &SelectionFilter::default())?;
+                    let metadata = store::load_metadata(&located.hash)?;
+                    Ok(item_json(
+                        &metadata,
+                        located.offset,
+                        located.global_offset,
+                        compact,
+                    )?)
+                })
+                .collect::<Result<_, ApiError>>()
+                .map(Json)
+        })
+        .await;
     }
-
-    let mut options = SearchOptions::default();
-    options.offset = params.offset.unwrap_or(0);
-    options.limit = params.count;
-
-    if let Some(sort) = params.sort {
-        options.sort = match sort.to_lowercase().as_str() {
-            "date" => crate::search::SortOrder::Date,
-            "copies" => crate::search::SortOrder::Copies,
-            "type" => crate::search::SortOrder::Type,
-            _ => crate::search::SortOrder::Date,
-        };
-    }
-
-    if let Some(order) = params.order {
-        options.order = match order.to_lowercase().as_str() {
-            "asc" | "ascending" => crate::search::SortDirection::Asc,
-            "desc" | "descending" => crate::search::SortDirection::Desc,
-            _ => crate::search::SortDirection::Desc,
-        };
-    }
-
-    let (items, _) = load_history_items(&index, &options).map_err(ApiError::from)?;
-    let mut response = Vec::new();
-    for item in items {
-        response.push(
-            json_from_metadata(&item.metadata, item.offset, &data_dir).map_err(ApiError::from)?,
-        );
-    }
-    Ok(Json(response))
+    list_items(params.list).await
 }
 
-#[derive(Clone)]
-enum Selector {
-    Hash(String),
-    Offset(usize),
+async fn search_items(
+    Query(mut params): Query<ListQuery>,
+) -> Result<Json<Vec<plugins::ClipboardJsonItem>>, ApiError> {
+    params
+        .count
+        .get_or_insert_with(|| DEFAULT_SEARCH_COUNT.to_string());
+    list_items(params).await
 }
 
-impl Selector {
-    fn parse(input: &str) -> Self {
-        if input.len() >= 6 {
-            Selector::Hash(input.to_string())
-        } else if let Ok(index) = input.parse::<usize>() {
-            Selector::Offset(index)
-        } else {
-            Selector::Hash(input.to_string())
-        }
-    }
+async fn list_items(params: ListQuery) -> Result<Json<Vec<plugins::ClipboardJsonItem>>, ApiError> {
+    let options = params.options()?;
+    let compact = params.is_compact();
+    run(move |cancel| {
+        let mut items = Vec::new();
+        store::stream_history_items(&options, cancel, |item| {
+            // One damaged item must not make the whole list unavailable.
+            match item_json(&item.metadata, item.offset, item.global_offset, compact) {
+                Ok(json) => items.push(json),
+                Err(error) => eprintln!("Skipped item {}: {error:#}", item.metadata.hash),
+            }
+            Ok(true)
+        })
+        .map_err(|error| match error.downcast_ref::<regex::Error>() {
+            Some(_) => ApiError::BadRequest(format!("{error:#}")),
+            None => ApiError::Internal(error),
+        })?;
+        Ok(Json(items))
+    })
+    .await
 }
 
 #[derive(Debug)]
@@ -235,16 +321,6 @@ enum ApiError {
     NotFound(String),
     BadRequest(String),
     Internal(anyhow::Error),
-}
-
-impl ApiError {
-    fn not_found(message: impl Into<String>) -> Self {
-        ApiError::NotFound(message.into())
-    }
-
-    fn bad_request(message: impl Into<String>) -> Self {
-        ApiError::BadRequest(message.into())
-    }
 }
 
 impl IntoResponse for ApiError {
@@ -277,25 +353,6 @@ struct ItemQuery {
 }
 
 #[derive(Debug, Deserialize)]
-struct ItemsQuery {
-    offset: Option<usize>,
-    count: Option<usize>,
-    ids: Option<String>,
-    sort: Option<String>,
-    order: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct SearchQuery {
-    query: Option<String>,
-    offset: Option<usize>,
-    count: Option<usize>,
-    formats: Option<String>,
-    sort: Option<String>,
-    order: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
 struct DirUpdateRequest {
     mode: String,
     path: String,
@@ -316,89 +373,58 @@ struct MtimeResponse {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct StatsHistoryEntry {
-    count: usize,
-    ids: Vec<String>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct StatsResponse {
-    total_items: usize,
-    total_size: u64,
-    type_counts: HashMap<String, usize>,
-    history: HashMap<String, HashMap<String, StatsHistoryEntry>>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
 struct VersionResponse {
-    version: String,
-    api_start_time: Option<u64>,
+    version: &'static str,
+    api_start_time: Option<i64>,
     api_start_time_iso: Option<String>,
+}
+
+fn locate(selector: &str, filter: &SelectionFilter) -> Result<Located, ApiError> {
+    store::find_item(selector, filter)?
+        .ok_or_else(|| ApiError::NotFound(format!("Unknown item {selector}")))
+}
+
+fn locate_any(selector: &str) -> Result<Located, ApiError> {
+    locate(selector, &SelectionFilter::default())
 }
 
 async fn get_item(
     Path(selector): Path<String>,
     Query(params): Query<ItemQuery>,
 ) -> Result<Json<plugins::ClipboardJsonItem>, ApiError> {
-    let index = load_index().map_err(ApiError::from)?;
-    let data_dir = data_dir_path().map_err(ApiError::from)?;
-
-    let mut filter = crate::search::SelectionFilter::default();
-    if let Some(formats) = params.formats {
-        for fmt in formats.split(',') {
-            let fmt = fmt.trim().to_lowercase();
-            match fmt.as_str() {
-                "text" => filter.include_text = true,
-                "image" => filter.include_image = true,
-                "file" | "files" => filter.include_file = true,
-                other => filter.include_formats.push(other.to_string()),
-            }
-        }
-    }
-
-    let (ordered, offsets) = ordered_index_filtered(&index, &filter);
-    let (hash, offset, real_index) = resolve_selector_filtered(&ordered, &offsets, &selector)?;
-    let metadata = load_metadata(&hash).map_err(ApiError::from)?;
-    let item = json_from_metadata_with_index(&metadata, offset, real_index, &data_dir)
-        .map_err(ApiError::from)?;
-    Ok(Json(item))
+    run(move |_| {
+        let mut filter = SelectionFilter::default();
+        add_formats(&mut filter, params.formats.as_deref());
+        let located = locate(&selector, &filter)?;
+        let metadata = store::load_metadata(&located.hash)?;
+        Ok(Json(item_json(
+            &metadata,
+            located.offset,
+            located.global_offset,
+            false,
+        )?))
+    })
+    .await
 }
 
 async fn get_item_data(
     Path(selector): Path<String>,
     Query(params): Query<ItemQuery>,
 ) -> Result<Json<plugins::ClipboardJsonFullItem>, ApiError> {
-    let index = load_index().map_err(ApiError::from)?;
-    let data_dir = data_dir_path().map_err(ApiError::from)?;
-
-    let mut filter = crate::search::SelectionFilter::default();
-    if let Some(formats) = params.formats {
-        for fmt in formats.split(',') {
-            let fmt = fmt.trim().to_lowercase();
-            match fmt.as_str() {
-                "text" => filter.include_text = true,
-                "image" => filter.include_image = true,
-                "file" | "files" => filter.include_file = true,
-                other => filter.include_formats.push(other.to_string()),
-            }
-        }
-    }
-
-    let (ordered, offsets) = ordered_index_filtered(&index, &filter);
-    let (hash, offset, real_index) = resolve_selector_filtered(&ordered, &offsets, &selector)?;
-    let metadata = load_metadata(&hash).map_err(ApiError::from)?;
-    let item_dir = data_dir.join(&metadata.relative_path);
-    let item = plugins::build_full_json_item(&metadata, &item_dir, Some(offset), Some(real_index))
-        .map_err(ApiError::from)?;
-    Ok(Json(item))
+    run(move |_| {
+        let mut filter = SelectionFilter::default();
+        add_formats(&mut filter, params.formats.as_deref());
+        let located = locate(&selector, &filter)?;
+        let metadata = store::load_metadata(&located.hash)?;
+        Ok(Json(full_item_json(&metadata, Some(&located))?))
+    })
+    .await
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PreviewResponse {
-    kind: String,
+    kind: &'static str,
     formats_order: Vec<String>,
     data: HashMap<String, PreviewData>,
 }
@@ -412,177 +438,133 @@ struct PreviewData {
 
 #[derive(Debug, Deserialize)]
 struct PreviewQuery {
-    interactive: Option<String>, // Accept string "true"/"false" to be safe, or bool if axum handles it well. Axum handles bool.
+    interactive: Option<bool>,
 }
 
 async fn preview_item(
     Path(selector): Path<String>,
     Query(params): Query<PreviewQuery>,
 ) -> Result<Json<PreviewResponse>, ApiError> {
-    let index = load_index().map_err(ApiError::from)?;
-    let data_dir = data_dir_path().map_err(ApiError::from)?;
-    let (ordered, offsets) = ordered_index(&index);
-    let (hash, _) = resolve_selector(&ordered, &offsets, &selector)?;
-    let metadata = load_metadata(&hash).map_err(ApiError::from)?;
-    let item_dir = data_dir.join(&metadata.relative_path);
+    let interactive = params.interactive.unwrap_or(true);
+    run(move |cancel| {
+        let metadata = store::load_metadata(&locate_any(&selector)?.hash)?;
+        let item_dir = store::item_dir(&metadata.hash)?;
+        cancel.check()?;
 
-    let interactive = params.interactive.as_deref().unwrap_or("true") == "true";
-
-    let preview_formats = plugins::build_preview_formats(&metadata, &item_dir)
-        .map_err(ApiError::from)?;
-
-    let mut data = HashMap::new();
-    let mut formats_order = Vec::new();
-
-    for format in preview_formats {
-        let mut template_ctx = format.data.clone();
-        if let Some(obj) = template_ctx.as_object_mut() {
-            obj.insert("interactive".to_string(), json!(interactive));
-        }
-
-        if let Ok(html) = HANDLEBARS.render(&format.template_name, &template_ctx) {
+        // `RandomState` has random keys, so copied markup can't guess the nonce.
+        let nonce = format!("{:x}", RandomState::new().hash_one(&metadata.hash));
+        let mut data = HashMap::new();
+        let mut formats_order = Vec::new();
+        for mut format in plugins::build_preview_formats(&metadata, &item_dir, cancel)? {
+            cancel.check()?;
+            if let Some(context) = format.data.as_object_mut() {
+                context.insert("interactive".to_string(), json!(interactive));
+                context.insert("nonce".to_string(), json!(nonce));
+            }
+            let html = HANDLEBARS
+                .render(&format.template_name, &format.data)
+                .with_context(|| format!("Failed to render {}", format.template_name))?;
             formats_order.push(format.plugin_id.clone());
             data.insert(
-                format.plugin_id.clone(),
+                format.plugin_id,
                 PreviewData {
                     html,
                     text: format.text,
                 },
             );
         }
-    }
-
-    let kind_str = match metadata.kind {
-        crate::data::model::EntryKind::Text => "text",
-        crate::data::model::EntryKind::Image => "image",
-        crate::data::model::EntryKind::File => "file",
-        crate::data::model::EntryKind::Other => "other",
-    };
-
-    Ok(Json(PreviewResponse {
-        kind: kind_str.to_string(),
-        formats_order,
-        data,
-    }))
+        Ok(Json(PreviewResponse {
+            kind: metadata.kind.as_str(),
+            formats_order,
+            data,
+        }))
+    })
+    .await
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct TextResponse {
     text: Option<String>,
+    /// Set when the text is markup because the item has no plain text.
     #[serde(skip_serializing_if = "Option::is_none")]
     is_raw: Option<bool>,
 }
 
-async fn get_item_text(
-    Path(selector): Path<String>,
-) -> Result<Json<TextResponse>, ApiError> {
-    let index = load_index().map_err(ApiError::from)?;
-    let data_dir = data_dir_path().map_err(ApiError::from)?;
-    let (ordered, offsets) = ordered_index(&index);
-    let (hash, _) = resolve_selector(&ordered, &offsets, &selector)?;
-    let metadata = load_metadata(&hash).map_err(ApiError::from)?;
-    let item_dir = data_dir.join(&metadata.relative_path);
-
-    let text_path = item_dir.join("text.txt");
-    if text_path.exists() {
-        let text = std::fs::read_to_string(&text_path)
-            .map_err(|e| ApiError::Internal(e.into()))?;
-        return Ok(Json(TextResponse {
-            text: Some(text),
-            is_raw: None,
-        }));
-    }
-
-    let html_path = item_dir.join("html.txt");
-    if html_path.exists() {
-        let html = std::fs::read_to_string(&html_path)
-            .map_err(|e| ApiError::Internal(e.into()))?;
-        return Ok(Json(TextResponse {
-            text: Some(html),
-            is_raw: Some(true),
-        }));
-    }
-
-    Ok(Json(TextResponse {
-        text: None,
-        is_raw: None,
-    }))
+async fn get_item_text(Path(selector): Path<String>) -> Result<Json<TextResponse>, ApiError> {
+    run(move |_| {
+        let item_dir = store::item_dir(&locate_any(&selector)?.hash)?;
+        let read = |name: &str| std::fs::read_to_string(item_dir.join(name)).ok();
+        let plain = read("text__content.txt");
+        let is_raw = plain.is_none().then_some(true);
+        let text = plain.or_else(|| read("html__content.html"));
+        Ok(Json(TextResponse {
+            is_raw: is_raw.filter(|_| text.is_some()),
+            text,
+        }))
+    })
+    .await
 }
 
-async fn copy_item(
-    Path(selector): Path<String>,
-) -> Result<(StatusCode, Json<plugins::ClipboardJsonItem>), ApiError> {
-    let index = load_index().map_err(ApiError::from)?;
-    let (ordered, offsets) = ordered_index(&index);
-    let (hash, offset) = resolve_selector(&ordered, &offsets, &selector)?;
-    copy_by_selector(&hash).map_err(ApiError::from)?;
-    let metadata = increment_copy_count(&hash).map_err(ApiError::from)?;
-    let data_dir = data_dir_path().map_err(ApiError::from)?;
-    let item = json_from_metadata(&metadata, offset, &data_dir).map_err(ApiError::from)?;
-    Ok((StatusCode::OK, Json(item)))
+async fn copy_item(selector: Path<String>) -> ItemResult {
+    use_item(selector, store::copy_item).await
 }
 
-async fn copy_item_plain(
-    Path(selector): Path<String>,
-) -> Result<(StatusCode, Json<plugins::ClipboardJsonItem>), ApiError> {
-    let index = load_index().map_err(ApiError::from)?;
-    let (ordered, offsets) = ordered_index(&index);
-    let (hash, offset) = resolve_selector(&ordered, &offsets, &selector)?;
-    crate::data::store::copy_plain_by_selector(&hash).map_err(ApiError::from)?;
-    let metadata = increment_copy_count(&hash).map_err(ApiError::from)?;
-    let data_dir = data_dir_path().map_err(ApiError::from)?;
-    let item = json_from_metadata(&metadata, offset, &data_dir).map_err(ApiError::from)?;
-    Ok((StatusCode::OK, Json(item)))
+async fn copy_item_plain(selector: Path<String>) -> ItemResult {
+    use_item(selector, store::copy_item_plain).await
 }
 
-
-async fn paste_item(
-    Path(selector): Path<String>,
-) -> Result<(StatusCode, Json<plugins::ClipboardJsonItem>), ApiError> {
-    let index = load_index().map_err(ApiError::from)?;
-    let (ordered, offsets) = ordered_index(&index);
-    let (hash, offset) = resolve_selector(&ordered, &offsets, &selector)?;
-    copy_by_selector(&hash).map_err(ApiError::from)?;
-    paste::simulate_paste().map_err(ApiError::from)?;
-    let metadata = increment_copy_count(&hash).map_err(ApiError::from)?;
-    let data_dir = data_dir_path().map_err(ApiError::from)?;
-    let item = json_from_metadata(&metadata, offset, &data_dir).map_err(ApiError::from)?;
-    Ok((StatusCode::OK, Json(item)))
+async fn paste_item(selector: Path<String>) -> ItemResult {
+    let item = use_item(selector, store::copy_item).await?;
+    run(|_| Ok(paste::simulate_paste()?)).await?;
+    Ok(item)
 }
 
-async fn paste_item_plain(
+async fn paste_item_plain(selector: Path<String>) -> ItemResult {
+    let item = use_item(selector, store::copy_item_plain).await?;
+    run(|_| Ok(paste::simulate_paste()?)).await?;
+    Ok(item)
+}
+
+/// Count a use without touching the clipboard.
+async fn put_item(selector: Path<String>) -> ItemResult {
+    use_item(selector, store::touch_item).await
+}
+
+type ItemResult = Result<Json<plugins::ClipboardJsonItem>, ApiError>;
+
+async fn use_item(
     Path(selector): Path<String>,
-) -> Result<(StatusCode, Json<plugins::ClipboardJsonItem>), ApiError> {
-    let index = load_index().map_err(ApiError::from)?;
-    let (ordered, offsets) = ordered_index(&index);
-    let (hash, offset) = resolve_selector(&ordered, &offsets, &selector)?;
-    crate::data::store::copy_plain_by_selector(&hash).map_err(ApiError::from)?;
-    paste::simulate_paste().map_err(ApiError::from)?;
-    let metadata = increment_copy_count(&hash).map_err(ApiError::from)?;
-    let data_dir = data_dir_path().map_err(ApiError::from)?;
-    let item = json_from_metadata(&metadata, offset, &data_dir).map_err(ApiError::from)?;
-    Ok((StatusCode::OK, Json(item)))
+    action: fn(&str) -> Result<EntryMetadata>,
+) -> ItemResult {
+    run(move |_| {
+        let metadata = action(&locate_any(&selector)?.hash)?;
+        // Using an item moves it to the top.
+        Ok(Json(item_json(&metadata, 0, 0, true)?))
+    })
+    .await
 }
 
 async fn delete_item(Path(selector): Path<String>) -> Result<StatusCode, ApiError> {
-    let index = load_index().map_err(ApiError::from)?;
-    let (ordered, offsets) = ordered_index(&index);
-    let (hash, _) = resolve_selector(&ordered, &offsets, &selector)?;
-    delete_entry(&hash).map_err(ApiError::from)?;
-    Ok(StatusCode::NO_CONTENT)
+    run(move |_| {
+        store::delete_entry(&locate_any(&selector)?.hash)?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
 }
 
-async fn put_item(
-    Path(selector): Path<String>,
-) -> Result<Json<plugins::ClipboardJsonItem>, ApiError> {
-    let index = load_index().map_err(ApiError::from)?;
-    let (ordered, offsets) = ordered_index(&index);
-    let (hash, offset) = resolve_selector(&ordered, &offsets, &selector)?;
-    let metadata = increment_copy_count(&hash).map_err(ApiError::from)?;
-    let data_dir = data_dir_path().map_err(ApiError::from)?;
-    let item = json_from_metadata(&metadata, offset, &data_dir).map_err(ApiError::from)?;
-    Ok(Json(item))
+#[derive(Debug, Deserialize)]
+struct DeleteAllQuery {
+    confirm: Option<bool>,
+}
+
+async fn delete_all_items(Query(params): Query<DeleteAllQuery>) -> Result<Json<Value>, ApiError> {
+    if params.confirm != Some(true) {
+        return Err(ApiError::BadRequest(
+            "Add confirm=true to delete the whole history".into(),
+        ));
+    }
+    run(|_| Ok(Json(json!({ "deleted": store::delete_all()? })))).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -595,294 +577,111 @@ async fn patch_item(
     Path(selector): Path<String>,
     Json(payload): Json<EditItemRequest>,
 ) -> Result<Json<plugins::ClipboardJsonFullItem>, ApiError> {
-    let index = load_index().map_err(ApiError::from)?;
-    let data_dir = data_dir_path().map_err(ApiError::from)?;
-    let (ordered, offsets) = ordered_index(&index);
-    let (hash, _) = resolve_selector(&ordered, &offsets, &selector)?;
-    let metadata = load_metadata(&hash).map_err(ApiError::from)?;
-    let item_dir = data_dir.join(&metadata.relative_path);
-
-    let mut new_formats = Vec::new();
-    
-    let (order, map) = plugins::extract_plugin_meta(&metadata)
-        .map_err(ApiError::from)?
-        .ok_or_else(|| ApiError::bad_request("Item has no plugin metadata"))?;
-    
-    for plugin_id in &order {
-        let plugin = plugins::plugin_by_id(plugin_id)
-            .ok_or_else(|| ApiError::bad_request(format!("Unknown plugin: {}", plugin_id)))?;
-        
-        if let Some(new_text) = payload.formats.get(plugin_id) {
-            if !plugin.is_editable() {
-                return Err(ApiError::bad_request(format!("Plugin {} is not editable", plugin_id)));
-            }
-            let _import = plugin.edit_item(new_text)
-                .map_err(ApiError::from)?;
-            new_formats.push(plugins::ClipboardJsonFormat {
-                plugin_id: plugin.id().to_string(),
-                kind: Some(plugin.kind().to_string()),
-                priority: Some(plugin.priority()),
-                entry_kind: Some(plugin.entry_kind()),
-                data: serde_json::Value::String(new_text.clone()),
-                metadata: serde_json::Value::Null,
-            });
-        } else if let Some(plugin_meta) = map.get(plugin_id) {
-            let stored_files = plugins::load_plugin_files(&item_dir, plugin_meta)
-                .map_err(ApiError::from)?;
-            let ctx = plugins::PluginContext {
-                metadata: &metadata,
-                plugin_meta,
-                item_dir: &item_dir,
-                stored_files: &stored_files,
-            };
-            let data = plugin.export_json(&ctx).map_err(ApiError::from)?;
-            new_formats.push(plugins::ClipboardJsonFormat {
-                plugin_id: plugin.id().to_string(),
-                kind: Some(plugin.kind().to_string()),
-                priority: Some(plugin.priority()),
-                entry_kind: Some(plugin.entry_kind()),
-                data,
-                metadata: plugin_meta.clone(),
-            });
+    run(move |_| {
+        let hash = locate_any(&selector)?.hash;
+        let metadata = store::load_metadata(&hash)?;
+        let mut item = full_item_json(&metadata, None)?;
+        for (plugin_id, text) in payload.formats {
+            let is_editable =
+                plugins::plugin_by_id(&plugin_id).is_some_and(|plugin| plugin.is_editable());
+            let format = item
+                .formats
+                .iter_mut()
+                .find(|format| format.plugin_id == plugin_id && is_editable)
+                .ok_or_else(|| {
+                    ApiError::BadRequest(format!("This item has no editable {plugin_id} format"))
+                })?;
+            format.data = Value::String(text);
+            format.metadata = Value::Null;
         }
-    }
+        // The id is derived from the contents and changes with them.
+        item.id = None;
+        item.summary = None;
+        item.search_text = None;
+        item.sources = vec!["edit".to_string()];
 
-    delete_entry(&hash).map_err(ApiError::from)?;
-
-    let new_item = plugins::ClipboardJsonFullItem {
-        index: None,
-        _index: None,
-        id: None,
-        date: Some(crate::util::time::format_iso(metadata.last_seen)),
-        first_date: Some(crate::util::time::format_iso(metadata.first_seen)),
-        summary: None,
-        item_type: Some(format!("{:?}", metadata.kind)),
-        size: None,
-        copy_count: Some(metadata.copy_count),
-        detected_formats: metadata.detected_formats.clone(),
-        sources: vec!["edit".to_string()],
-        search_text: None,
-        data_path: None,
-        formats: new_formats,
-    };
-
-    let new_metadata = store_json_item(&new_item).map_err(ApiError::from)?;
-    let new_item_dir = data_dir.join(&new_metadata.relative_path);
-    let new_index = load_index().map_err(ApiError::from)?;
-    let (_, new_offsets) = ordered_index(&new_index);
-    let offset = new_offsets.get(&new_metadata.hash).copied();
-    let result = plugins::build_full_json_item(&new_metadata, &new_item_dir, offset, None)
-        .map_err(ApiError::from)?;
-    
-    Ok(Json(result))
+        // The original is only removed once the edited version is stored.
+        let edited = store::store_json_item(&item)?;
+        if edited.hash != hash {
+            store::delete_entry(&hash)?;
+        }
+        let located = locate_any(&edited.hash)?;
+        Ok(Json(full_item_json(&edited, Some(&located))?))
+    })
+    .await
 }
 
-async fn search_items(
-    Query(params): Query<SearchQuery>,
-) -> Result<Json<Vec<plugins::ClipboardJsonItem>>, ApiError> {
-    let query = params.query.as_deref().unwrap_or("").trim();
-    let has_sort = params.sort.is_some();
-    if query.is_empty() && params.formats.is_none() && !has_sort {
-        return Err(ApiError::bad_request(
-            "query, formats, or sort parameter must be provided",
-        ));
-    }
-    let index = load_index().map_err(ApiError::from)?;
-    let data_dir = data_dir_path().map_err(ApiError::from)?;
-
-    let (parsed_query, is_regex, selection_filter) =
-        crate::search::parse_search_query(query, false);
-
-    let mut options = SearchOptions::default();
-    if !parsed_query.is_empty() {
-        options.query = Some(parsed_query);
-    }
-    options.regex = is_regex;
-    options.filter = selection_filter;
-
-    options.offset = params.offset.unwrap_or(0);
-    options.limit = Some(params.count.unwrap_or(50));
-
-    if let Some(sort) = params.sort {
-        options.sort = match sort.to_lowercase().as_str() {
-            "date" => crate::search::SortOrder::Date,
-            "copies" => crate::search::SortOrder::Copies,
-            "type" => crate::search::SortOrder::Type,
-            "relevance" => crate::search::SortOrder::Relevance,
-            _ => crate::search::SortOrder::Date,
-        };
-    }
-
-    if let Some(order) = params.order {
-        options.order = match order.to_lowercase().as_str() {
-            "asc" | "ascending" => crate::search::SortDirection::Asc,
-            "desc" | "descending" => crate::search::SortDirection::Desc,
-            _ => crate::search::SortDirection::Desc,
-        };
-    }
-
-    if let Some(formats) = params.formats {
-        for fmt in formats.split(',') {
-            let fmt = fmt.trim().to_lowercase();
-            match fmt.as_str() {
-                "text" => options.filter.include_text = true,
-                "image" => options.filter.include_image = true,
-                "file" | "files" => options.filter.include_file = true,
-                "html" => options.filter.include_html = true,
-                other => options.filter.include_formats.push(other.to_string()),
-            }
-        }
-    }
-
-    let (items, _) = load_history_items(&index, &options).map_err(ApiError::from)?;
-    let mut response = Vec::new();
-    for item in items {
-        response.push(
-            json_from_metadata_with_index(
-                &item.metadata,
-                item.offset,
-                item.global_offset,
-                &data_dir,
-            )
-            .map_err(ApiError::from)?,
-        );
-    }
-    Ok(Json(response))
-}
-
-async fn get_stats() -> Result<Json<StatsResponse>, ApiError> {
-    let index = load_index().map_err(ApiError::from)?;
-
-    let total_items = index.len();
-    let total_size = index.values().map(|r| r.byte_size).sum();
-
-    let mut type_counts = HashMap::new();
-    let mut history: HashMap<String, HashMap<String, StatsHistoryEntry>> = HashMap::new();
-
-    for record in index.values() {
-        let kind_str = match record.kind {
-            crate::data::model::EntryKind::Text => "text",
-            crate::data::model::EntryKind::Image => "image",
-            crate::data::model::EntryKind::File => "file",
-            crate::data::model::EntryKind::Other => "other",
-        };
-        *type_counts.entry(kind_str.to_string()).or_insert(0) += 1;
-
-        if record.detected_formats.iter().any(|f| {
-            let f = f.to_lowercase();
-            f == "html" || f.contains("public.html") || f.contains("text/html")
-        }) {
-            *type_counts.entry("html".to_string()).or_insert(0) += 1;
-        }
-
-        // History grouping
-        let date = format_iso(record.last_seen)
-            .split('T')
-            .next()
-            .unwrap_or("unknown")
-            .to_string();
-
-        let day_entry = history.entry(date).or_default();
-        let type_entry = day_entry
-            .entry(kind_str.to_string())
-            .or_insert(StatsHistoryEntry {
-                count: 0,
-                ids: Vec::new(),
-            });
-        type_entry.count += 1;
-        type_entry.ids.push(record.hash.clone());
-    }
-
-    Ok(Json(StatsResponse {
-        total_items,
-        total_size,
-        type_counts,
-        history,
-    }))
+async fn get_stats() -> Result<Json<Stats>, ApiError> {
+    run(|_| Ok(Json(stats::compute(&*index::ordered_records()?, now())))).await
 }
 
 async fn get_mtime() -> Result<Json<MtimeResponse>, ApiError> {
-    // Use cached index for mtime checks to reduce disk I/O
-    // The watcher updates the index when new items are stored
-    let index = load_index().map_err(ApiError::from)?;
-    if let Some(record) = index.values().max_by_key(|record| record.last_seen) {
+    run(|_| {
+        let records = index::ordered_records()?;
+        let newest = records.first();
         Ok(Json(MtimeResponse {
-            last_modified: Some(format_iso(record.last_seen)),
-            id: Some(record.hash.clone()),
+            last_modified: newest.map(|record| format_iso(record.last_seen)),
+            id: newest.map(|record| record.hash.clone()),
         }))
-    } else {
-        Ok(Json(MtimeResponse {
-            last_modified: None,
-            id: None,
-        }))
-    }
+    })
+    .await
 }
 
 async fn get_version() -> Json<VersionResponse> {
-    let version = env!("CARGO_PKG_VERSION").to_string();
-
-    let (api_start_time, api_start_time_iso) = match API_START_TIME.get().copied() {
-        Some(timestamp) => {
-            let datetime = time::OffsetDateTime::from_unix_timestamp(timestamp as i64)
-                .unwrap_or_else(|_| time::OffsetDateTime::UNIX_EPOCH);
-            let iso_string = format_iso(datetime);
-            (Some(timestamp), Some(iso_string))
-        }
-        None => (None, None),
-    };
-
+    let api_start_time = API_START_TIME.get().copied();
     Json(VersionResponse {
-        version,
+        version: env!("CARGO_PKG_VERSION"),
         api_start_time,
-        api_start_time_iso,
+        api_start_time_iso: api_start_time
+            .and_then(|seconds| time::OffsetDateTime::from_unix_timestamp(seconds).ok())
+            .map(format_iso),
+    })
+}
+
+fn dir_response(path: PathBuf) -> Json<DirResponse> {
+    Json(DirResponse {
+        path: path.display().to_string(),
     })
 }
 
 async fn get_dir() -> Result<Json<DirResponse>, ApiError> {
-    let config = load_config().map_err(ApiError::from)?;
-    Ok(Json(DirResponse {
-        path: config.data_dir().to_string_lossy().to_string(),
-    }))
+    Ok(dir_response(index::data_dir()?))
 }
 
 async fn update_dir(Json(payload): Json<DirUpdateRequest>) -> Result<Json<DirResponse>, ApiError> {
     let target = PathBuf::from(&payload.path);
-    match payload.mode.as_str() {
-        "move" => {
-            config_move_data_dir(target).map_err(ApiError::from)?;
-            refresh_index().map_err(ApiError::from)?;
-        }
-        "update" => {
-            config_set_data_dir(target).map_err(ApiError::from)?;
-            refresh_index().map_err(ApiError::from)?;
-        }
-        other => return Err(ApiError::bad_request(format!("Unsupported mode {other}"))),
+    if !target.is_absolute() {
+        return Err(ApiError::BadRequest("path must be absolute".into()));
     }
-    let config = load_config().map_err(ApiError::from)?;
-    Ok(Json(DirResponse {
-        path: config.data_dir().to_string_lossy().to_string(),
-    }))
+    let action = match payload.mode.as_str() {
+        "move" => store::move_data_dir,
+        "update" => store::use_data_dir,
+        other => return Err(ApiError::BadRequest(format!("Unsupported mode {other}"))),
+    };
+    let path = run(move |_| Ok(action(&target)?)).await?;
+    changes::watch_data_dir();
+    Ok(dir_response(path))
 }
 
 async fn copy_payload(
     Json(payload): Json<plugins::ClipboardJsonFullItem>,
 ) -> Result<StatusCode, ApiError> {
-    copy_json_item(&payload).map_err(ApiError::from)?;
-    Ok(StatusCode::NO_CONTENT)
+    run(move |_| {
+        store::copy_json_item(&payload)?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
 }
 
 async fn save_payload(
     Json(payload): Json<plugins::ClipboardJsonFullItem>,
 ) -> Result<Json<plugins::ClipboardJsonFullItem>, ApiError> {
-    let metadata = store_json_item(&payload).map_err(ApiError::from)?;
-    let data_dir = data_dir_path().map_err(ApiError::from)?;
-    let item_dir = data_dir.join(&metadata.relative_path);
-    let index = load_index().map_err(ApiError::from)?;
-    let (_, offsets) = ordered_index(&index);
-    let offset = offsets.get(&metadata.hash).copied();
-    let item = plugins::build_full_json_item(&metadata, &item_dir, offset, None)
-        .map_err(ApiError::from)?;
-    Ok(Json(item))
+    run(move |_| {
+        let metadata = store::store_json_item(&payload)?;
+        let located = locate_any(&metadata.hash)?;
+        Ok(Json(full_item_json(&metadata, Some(&located))?))
+    })
+    .await
 }
 
 #[derive(Debug, Serialize)]
@@ -894,217 +693,111 @@ struct ExportResponse {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct ImportRequest {
-    version: String,
     data: String,
 }
 
 #[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
 struct ImportResponse {
     imported: usize,
-    skipped: usize,
     errors: usize,
 }
 
 async fn export_items() -> Result<Json<ExportResponse>, ApiError> {
-    let index = load_fresh_index()?;
-    let data_dir = data_dir_path().map_err(ApiError::from)?;
-
-    let mut options = crate::search::SearchOptions::default();
-    options.limit = None;
-
-    let (items, _) = load_history_items(&index, &options).map_err(ApiError::from)?;
-    let mut export_items = Vec::new();
-
-    for item in items {
-        let item_dir = data_dir.join(&item.metadata.relative_path);
-        if let Ok(full_item) = plugins::build_full_json_item(&item.metadata, &item_dir, Some(item.offset), None) {
-            export_items.push(full_item);
-        }
-    }
-
-    let data = serde_json::to_string(&export_items).map_err(|e| ApiError::Internal(e.into()))?;
-
-    let now = time::OffsetDateTime::now_utc();
-    let recommended_file_name = format!(
-        "clipboard-export-{}.json",
-        now.format(&time::format_description::parse("[year]-[month]-[day]").unwrap()).unwrap_or_default()
-    );
-
-    Ok(Json(ExportResponse {
-        version: env!("CARGO_PKG_VERSION").to_string(),
-        recommended_file_name,
-        data,
-    }))
+    run(|cancel| {
+        let mut items = Vec::new();
+        store::stream_history_items(&SearchOptions::default(), cancel, |item: HistoryItem| {
+            match full_item_json(&item.metadata, None) {
+                Ok(json) => items.push(json),
+                Err(error) => eprintln!("Skipped item {}: {error:#}", item.metadata.hash),
+            }
+            Ok(true)
+        })?;
+        let today = to_local(now()).date();
+        Ok(Json(ExportResponse {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            recommended_file_name: format!("clipboard-export-{today}.json"),
+            data: serde_json::to_string(&items).context("Failed to encode the export")?,
+        }))
+    })
+    .await
 }
 
 async fn import_items(
     Json(payload): Json<ImportRequest>,
 ) -> Result<Json<ImportResponse>, ApiError> {
-    let items: Vec<plugins::ClipboardJsonFullItem> = serde_json::from_str(&payload.data)
-        .map_err(|e| ApiError::bad_request(format!("Invalid import data: {}", e)))?;
-
-    let mut imported = 0;
-    let mut skipped = 0;
-    let mut errors = 0;
-
-    for item in items {
-        match store_json_item(&item) {
-            Ok(_) => imported += 1,
-            Err(e) => {
-                let err_str = e.to_string();
-                if err_str.contains("already exists") || err_str.contains("duplicate") {
-                    skipped += 1;
-                } else {
-                    errors += 1;
+    // An import runs to the end even if the client leaves.
+    tokio::task::spawn_blocking(move || {
+        let items = plugins::parse_export(&payload.data)
+            .map_err(|error| ApiError::BadRequest(format!("Invalid import data: {error:#}")))?;
+        let mut response = ImportResponse {
+            imported: 0,
+            errors: 0,
+        };
+        for item in items {
+            match store::store_json_item(&item) {
+                Ok(_) => response.imported += 1,
+                Err(error) => {
+                    eprintln!("Failed to import an item: {error:#}");
+                    response.errors += 1;
                 }
             }
         }
-    }
-
-    Ok(Json(ImportResponse {
-        imported,
-        skipped,
-        errors,
-    }))
+        Ok(Json(response))
+    })
+    .await
+    .context("The import was interrupted")?
 }
 
-fn items_by_selectors(
-    index: &SearchIndex,
-    data_dir: &std::path::Path,
-    selectors: Vec<Selector>,
-) -> Result<Json<Vec<plugins::ClipboardJsonItem>>, ApiError> {
-    let (ordered, offsets) = ordered_index(index);
-    let mut response = Vec::new();
-    for selector in selectors {
-        let (hash, offset) = match selector {
-            Selector::Hash(hash) => {
-                let offset = offsets
-                    .get(&hash)
-                    .copied()
-                    .ok_or_else(|| ApiError::not_found(format!("Unknown item {hash}")))?;
-                (hash, offset)
-            }
-            Selector::Offset(index) => {
-                let record = ordered
-                    .get(index)
-                    .ok_or_else(|| ApiError::not_found(format!("No item at offset {index}")))?;
-                (record.hash.clone(), index)
-            }
-        };
-        let metadata = load_metadata(&hash).map_err(ApiError::from)?;
-        response.push(json_from_metadata(&metadata, offset, data_dir).map_err(ApiError::from)?);
-    }
-    Ok(Json(response))
-}
-
-fn ordered_index(index: &SearchIndex) -> (Vec<&SearchIndexRecord>, HashMap<String, usize>) {
-    let mut ordered: Vec<_> = index.values().collect();
-    ordered.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
-    let offsets = ordered
-        .iter()
-        .enumerate()
-        .map(|(idx, record)| (record.hash.clone(), idx))
-        .collect();
-    (ordered, offsets)
-}
-
-fn ordered_index_filtered<'a>(
-    index: &'a SearchIndex,
-    filter: &crate::search::SelectionFilter,
-) -> (Vec<(usize, &'a SearchIndexRecord)>, HashMap<String, usize>) {
-    let mut all_ordered: Vec<_> = index.values().collect();
-    all_ordered.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
-
-    let filtered: Vec<_> = all_ordered
-        .iter()
-        .enumerate()
-        .filter(|(_, record)| filter.matches(record))
-        .map(|(idx, record)| (idx, *record))
-        .collect();
-
-    let offsets = filtered
-        .iter()
-        .enumerate()
-        .map(|(filtered_idx, (_, record))| (record.hash.clone(), filtered_idx))
-        .collect();
-    (filtered, offsets)
-}
-
-fn resolve_selector(
-    ordered: &[&SearchIndexRecord],
-    offsets: &HashMap<String, usize>,
-    selector: &str,
-) -> Result<(String, usize), ApiError> {
-    match Selector::parse(selector) {
-        Selector::Hash(hash) => {
-            let offset = offsets
-                .get(&hash)
-                .copied()
-                .ok_or_else(|| ApiError::not_found(format!("Unknown item {hash}")))?;
-            Ok((hash, offset))
-        }
-        Selector::Offset(index) => {
-            let record = ordered
-                .get(index)
-                .ok_or_else(|| ApiError::not_found(format!("No item at offset {index}")))?;
-            Ok((record.hash.clone(), index))
-        }
-    }
-}
-
-fn resolve_selector_filtered(
-    ordered: &[(usize, &SearchIndexRecord)],
-    offsets: &HashMap<String, usize>,
-    selector: &str,
-) -> Result<(String, usize, usize), ApiError> {
-    match Selector::parse(selector) {
-        Selector::Hash(hash) => {
-            let offset = offsets
-                .get(&hash)
-                .copied()
-                .ok_or_else(|| ApiError::not_found(format!("Unknown item {hash}")))?;
-            let (real_index, _) = ordered
-                .get(offset)
-                .ok_or_else(|| ApiError::not_found(format!("Unknown item {hash}")))?;
-            Ok((hash, offset, *real_index))
-        }
-        Selector::Offset(index) => {
-            let (real_index, record) = ordered
-                .get(index)
-                .ok_or_else(|| ApiError::not_found(format!("No item at offset {index}")))?;
-            Ok((record.hash.clone(), index, *real_index))
-        }
-    }
-}
-
-fn data_dir_path() -> Result<PathBuf> {
-    let config = load_config()?;
-    ensure_data_dir(&config)
-}
-
-fn load_fresh_index() -> Result<Arc<SearchIndex>, ApiError> {
-    refresh_index().map_err(ApiError::from)?;
-    load_index().map_err(ApiError::from)
-}
-
-fn json_from_metadata(
+/// Item with its primary format. Compact items carry a thumbnail or an excerpt
+/// instead of the full content, which can be many megabytes.
+fn item_json(
     metadata: &EntryMetadata,
     offset: usize,
-    data_dir: &std::path::Path,
+    global_offset: usize,
+    compact: bool,
 ) -> Result<plugins::ClipboardJsonItem> {
-    let item_dir = data_dir.join(&metadata.relative_path);
-    plugins::build_json_item_with_preference(metadata, &item_dir, offset, None, None)
+    const EXCERPT_CHARS: usize = 300;
+    let item_dir = store::item_dir(&metadata.hash)?;
+    if !compact {
+        return plugins::build_json_item_with_preference(
+            metadata,
+            &item_dir,
+            offset,
+            None,
+            Some(global_offset),
+        );
+    }
+    let data = match metadata.kind {
+        EntryKind::Image => store::thumbnail(metadata)
+            .map(|png| format!("data:image/png;base64,{}", BASE64.encode(png)))
+            .map_or(Value::Null, Value::String),
+        EntryKind::File => json!(store::resolved_file_paths(metadata)),
+        EntryKind::Text | EntryKind::Other => {
+            json!(clip_chars(
+                metadata.summary.as_deref().unwrap_or_default(),
+                EXCERPT_CHARS
+            ))
+        }
+    };
+    Ok(plugins::json_item(
+        metadata,
+        &item_dir,
+        metadata.kind.as_str(),
+        data,
+        offset,
+        Some(global_offset),
+    ))
 }
 
-fn json_from_metadata_with_index(
+fn full_item_json(
     metadata: &EntryMetadata,
-    offset: usize,
-    real_index: usize,
-    data_dir: &std::path::Path,
-) -> Result<plugins::ClipboardJsonItem> {
-    let item_dir = data_dir.join(&metadata.relative_path);
-    plugins::build_json_item_with_preference(metadata, &item_dir, offset, None, Some(real_index))
+    located: Option<&Located>,
+) -> Result<plugins::ClipboardJsonFullItem> {
+    plugins::build_full_json_item(
+        metadata,
+        &store::item_dir(&metadata.hash)?,
+        located.map(|located| located.offset),
+        located.map(|located| located.global_offset),
+    )
 }

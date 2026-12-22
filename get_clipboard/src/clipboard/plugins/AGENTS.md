@@ -35,75 +35,7 @@ static REGISTRY: Lazy<Vec<&'static dyn ClipboardPlugin>> = Lazy::new(|| {
 
 ## Code Style
 
-### Plugin Trait
-```rust
-pub trait ClipboardPlugin: Send + Sync {
-    fn name(&self) -> &'static str;
-    
-    fn can_handle(&self, snapshot: &ClipboardSnapshot) -> bool;
-    
-    fn capture(&self, snapshot: &ClipboardSnapshot) -> Result<PluginCapture>;
-    
-    fn searchable_text(&self, capture: &PluginCapture) -> Option<String>;
-    
-    fn preview_template_name(&self) -> String;
-    
-    fn get_preview_data(&self, ctx: &PluginContext<'_>) -> Result<Value>;
-    
-    fn get_summary(&self, is_tty: bool, ctx: &PluginContext<'_>) -> Option<String>;
-    
-    fn is_editable(&self) -> bool { false }
-    
-    fn get_editable_text(&self, ctx: &PluginContext<'_>) -> Result<String>;
-    
-    fn edit_item(&self, new_text: &str) -> Result<PluginImport>;
-}
-```
-
-### Implementing a Plugin
-```rust
-pub static TEXT_PLUGIN: &TextPlugin = &TextPlugin;
-
-struct TextPlugin;
-
-impl ClipboardPlugin for TextPlugin {
-    fn name(&self) -> &'static str { "text" }
-    
-    fn can_handle(&self, snapshot: &ClipboardSnapshot) -> bool {
-        snapshot.types.iter().any(|t| t == "public.utf8-plain-text")
-    }
-    
-    fn capture(&self, snapshot: &ClipboardSnapshot) -> Result<PluginCapture> {
-        let text = snapshot.get_string("public.utf8-plain-text")?;
-        Ok(PluginCapture {
-            plugin_name: self.name().to_string(),
-            files: vec![StoredFile::new("text.txt", text.as_bytes())],
-            metadata: json!({}),
-        })
-    }
-    
-    fn get_summary(&self, is_tty: bool, ctx: &PluginContext<'_>) -> Option<String> {
-        let text = ctx.files.get("text.txt")?.read_string().ok()?;
-        let line = text.lines().next()?;
-        Some(if is_tty {
-            truncate(line, 80)
-        } else {
-            line.to_string()
-        })
-    }
-}
-```
-
-### Preview Data Pattern
-```rust
-fn get_preview_data(&self, ctx: &PluginContext<'_>) -> Result<Value> {
-    Ok(json!({
-        "text": ctx.files.get("text.txt")?.read_string()?,
-        "lineCount": ctx.metadata.line_count,
-        "isEditable": self.is_editable(),
-    }))
-}
-```
+See [README.md](README.md) for the trait and an example. `text.rs` is a complete plugin.
 
 ## Conventions
 
@@ -126,7 +58,6 @@ fn get_preview_data(&self, ctx: &PluginContext<'_>) -> Result<Value> {
 - ✅ **Always do:**
   - Implement all required trait methods
   - Store content as files, not in metadata
-  - Provide searchable text when applicable
   - Create preview template
 
 - ⚠️ **Ask first:**

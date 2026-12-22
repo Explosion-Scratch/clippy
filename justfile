@@ -4,7 +4,7 @@ default:
 # Install all dependencies
 install:
     bun install
-    cd get_clipboard/frontend-app && npm install
+    cd get_clipboard/frontend-app && bun install
     cd src-tauri && cargo fetch
     cd get_clipboard && cargo fetch
 

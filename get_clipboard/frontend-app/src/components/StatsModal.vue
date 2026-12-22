@@ -1,83 +1,92 @@
 <template>
   <div class="fixed inset-0 bg-black/20 z-50 flex items-center justify-center backdrop-blur-sm" @click.self="$emit('close')">
-    <div class="bg-white rounded-xl shadow-2xl w-[800px] max-w-[95vw] max-h-[90vh] overflow-hidden flex flex-col">
-      <div class="p-5 border-b border-gray-100 flex justify-between items-center bg-gradient-to-r from-gray-50 to-white">
+    <div class="bg-white rounded-xl shadow-2xl w-[960px] max-w-[95vw] max-h-[90vh] overflow-hidden flex flex-col">
+      <div class="p-5 border-b border-gray-100 flex justify-between items-center">
         <h3 class="font-semibold text-lg flex items-center gap-2">
           <PhChartLineUp :size="24" class="text-blue-600" />
-          Library Statistics
+          Statistics
+          <span v-if="stats?.history.length" class="text-xs font-normal text-gray-400">
+            since {{ formatDay(stats.history[0].date) }}
+          </span>
         </h3>
         <button @click="$emit('close')" class="text-gray-400 hover:text-gray-600 p-1 rounded-lg hover:bg-gray-100 transition-colors">
           <PhX :size="20" />
         </button>
       </div>
-      
-      <div class="p-6 overflow-y-auto scrollbar-thin">
-        <div v-if="stats" class="space-y-8">
-          <div class="grid grid-cols-3 gap-4">
-            <div class="stat-card bg-gradient-to-br from-blue-50 to-blue-100/50 border-blue-200">
-              <div class="text-2xl font-bold text-blue-600">{{ stats.totalItems }}</div>
-              <div class="text-xs text-blue-500 uppercase font-semibold tracking-wider">Total Items</div>
-            </div>
-            <div class="stat-card bg-gradient-to-br from-green-50 to-green-100/50 border-green-200">
-              <div class="text-2xl font-bold text-green-600">{{ formatBytes(stats.totalSize) }}</div>
-              <div class="text-xs text-green-500 uppercase font-semibold tracking-wider">Total Size</div>
-            </div>
-            <div class="stat-card bg-gradient-to-br from-purple-50 to-purple-100/50 border-purple-200">
-              <div class="text-2xl font-bold text-purple-600">{{ Object.keys(stats.typeCounts).length }}</div>
-              <div class="text-xs text-purple-500 uppercase font-semibold tracking-wider">Item Types</div>
-            </div>
-          </div>
 
-          <div class="border border-gray-200 rounded-xl p-4 bg-white shadow-sm">
-            <h4 class="text-sm font-medium text-gray-700 mb-4 flex items-center gap-2">
-              <PhChartBar :size="18" />
-              Items Added History
-            </h4>
-            <div class="h-64">
-              <canvas ref="chartCanvas"></canvas>
-            </div>
-            <div class="mt-4 text-xs text-gray-400 text-center">
-              Click on a bar to view items for that day
-            </div>
-          </div>
+      <div v-if="!stats" class="flex justify-center py-10"><div class="spinner w-8 h-8" /></div>
 
-          <div v-if="selectedDay" class="border border-gray-200 rounded-xl overflow-hidden flex flex-col max-h-96">
-            <div class="bg-gray-50 px-4 py-2 border-b border-gray-200 flex justify-between items-center flex-shrink-0">
-              <span class="font-semibold text-sm">{{ selectedDay.date }}</span>
-              <button @click="selectedDay = null" class="text-xs text-blue-500 hover:underline">Close</button>
-            </div>
-            
-            <div class="p-2 bg-white overflow-y-auto scrollbar-thin">
-              <div v-if="loadingDayItems" class="flex justify-center py-4">
-                <div class="spinner w-6 h-6" />
-              </div>
-              <div v-else class="space-y-1">
-                <div 
-                  v-for="item in dayItems" 
-                  :key="item.id"
-                  @click="$emit('load-item', item.id); $emit('close')"
-                  class="flex items-center gap-3 px-3 py-2 rounded-lg hover:bg-gray-50 cursor-pointer border border-transparent hover:border-gray-100 group transition-all"
-                >
-                  <div class="text-gray-400 group-hover:text-blue-500 flex-shrink-0">
-                    <PhTextT v-if="item.type === 'text'" :size="16" />
-                    <PhImageIcon v-else-if="item.type === 'image'" :size="16" />
-                    <PhFileIcon v-else-if="item.type === 'file'" :size="16" />
-                    <PhCube v-else :size="16" />
-                  </div>
-                  <div class="flex-1 text-xs text-gray-700 truncate font-mono">
-                    {{ item.summary || item.data }}
-                  </div>
-                  <div class="text-[10px] text-gray-400 tabular-nums flex-shrink-0">
-                    {{ formatBytes(item.size) }}
-                  </div>
-                </div>
-              </div>
-            </div>
+      <div v-else class="p-6 overflow-y-auto scrollbar-thin space-y-6">
+        <div class="grid grid-cols-2 md:grid-cols-4 gap-3">
+          <div v-for="card in cards" :key="card.label" class="p-3 rounded-xl border border-gray-200">
+            <div class="text-xl font-bold text-gray-900 tabular-nums">{{ card.value }}</div>
+            <div class="text-xs text-gray-500">{{ card.label }}</div>
+            <div v-if="card.detail" class="text-[10px] text-gray-400">{{ card.detail }}</div>
           </div>
         </div>
-        
-        <div v-else class="flex justify-center py-10">
-          <div class="spinner w-8 h-8" />
+
+        <section class="panel">
+          <div class="flex items-center gap-4 flex-wrap mb-4">
+            <h4 class="title mr-auto">New items</h4>
+            <div v-for="group in switches" :key="group.name" class="flex gap-1">
+              <button
+                v-for="option in group.options"
+                :key="option.value"
+                class="px-2 py-1 text-xs rounded-md border"
+                :class="group.value === option.value
+                  ? 'bg-stone-500/10 text-black border-stone-500'
+                  : 'bg-gray-100 text-gray-600 hover:bg-gray-200 border-transparent'"
+                @click="group.select(option.value)"
+              >
+                {{ option.label }}
+              </button>
+            </div>
+          </div>
+          <div class="h-64"><canvas ref="historyCanvas" /></div>
+          <p class="mt-3 text-xs text-gray-400 text-center">
+            {{ rangeTotal.toLocaleString() }} new items in this period. Click a bar to list them.
+          </p>
+        </section>
+
+        <section v-if="period" class="panel">
+          <div class="flex justify-between items-center mb-2">
+            <h4 class="title">{{ period.title }} · {{ period.total.toLocaleString() }} items</h4>
+            <button @click="closePeriod" class="text-xs text-blue-500 hover:underline">Close</button>
+          </div>
+          <div class="max-h-80 overflow-y-auto scrollbar-thin">
+            <button v-for="item in periodItems" :key="item.id" class="row" @click="openItem(item)">
+              <component :is="icons[item.type] ?? PhCube" :size="16" class="text-gray-400 flex-shrink-0" />
+              <span class="flex-1 truncate font-mono text-left">{{ item.summary || item.type }}</span>
+              <span class="text-gray-400 tabular-nums">{{ formatBytes(item.size) }}</span>
+            </button>
+            <div v-if="loadingPeriod" class="flex justify-center py-3"><div class="spinner w-5 h-5" /></div>
+            <button
+              v-else-if="periodItems.length < period.total && !periodEnded"
+              class="w-full py-2 text-xs text-blue-500 hover:underline"
+              @click="loadPeriodItems"
+            >
+              Show more
+            </button>
+          </div>
+        </section>
+
+        <div class="grid md:grid-cols-2 gap-6">
+          <section class="panel">
+            <h4 class="title mb-3">Time of day</h4>
+            <div class="h-40"><canvas ref="hourCanvas" /></div>
+          </section>
+          <section class="panel">
+            <h4 class="title mb-3">Day of the week</h4>
+            <div class="h-40"><canvas ref="weekdayCanvas" /></div>
+          </section>
+          <section v-for="list in lists" :key="list.title" class="panel min-w-0">
+            <h4 class="title mb-2">{{ list.title }}</h4>
+            <button v-for="item in list.items" :key="item.id" class="row" @click="openItem(item)">
+              <component :is="icons[item.type] ?? PhCube" :size="16" class="text-gray-400 flex-shrink-0" />
+              <span class="flex-1 truncate font-mono text-left">{{ item.summary || item.type }}</span>
+              <span class="text-gray-400 tabular-nums">{{ list.value(item) }}</span>
+            </button>
+          </section>
         </div>
       </div>
     </div>
@@ -85,138 +94,266 @@
 </template>
 
 <script setup>
-import { ref, watch, nextTick, onMounted } from 'vue'
-import { PhChartLineUp, PhChartBar, PhX, PhTextT, PhImage as PhImageIcon, PhFile as PhFileIcon, PhCube } from '@phosphor-icons/vue'
-import Chart from 'chart.js/auto'
+import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
+import { PhChartLineUp, PhX, PhTextT, PhImage, PhFile, PhCube } from '@phosphor-icons/vue'
+import { Chart, BarController, BarElement, CategoryScale, Legend, LinearScale, Tooltip } from 'chart.js'
+import { api, isAbort } from '../utils/api'
+import { formatBytes } from '../utils/format'
 
-const props = defineProps({
-  stats: Object
+Chart.register(BarController, BarElement, CategoryScale, Legend, LinearScale, Tooltip)
+
+const PERIOD_PAGE = 100
+const LIST_LENGTH = 8
+const KINDS = [
+  { id: 'text', label: 'Text', color: '#3b82f6' },
+  { id: 'image', label: 'Images', color: '#10b981' },
+  { id: 'file', label: 'Files', color: '#a855f7' },
+  { id: 'other', label: 'Other', color: '#f59e0b' }
+]
+const RANGES = [
+  { value: 30, label: '30 days' },
+  { value: 90, label: '90 days' },
+  { value: 365, label: '1 year' },
+  { value: Infinity, label: 'All' }
+]
+const GROUPINGS = [
+  { value: 'day', label: 'Day' },
+  { value: 'week', label: 'Week' },
+  { value: 'month', label: 'Month' }
+]
+const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
+const icons = { text: PhTextT, image: PhImage, file: PhFile }
+
+const props = defineProps({ stats: Object })
+const emit = defineEmits(['close', 'load-item'])
+
+const historyCanvas = ref(null)
+const hourCanvas = ref(null)
+const weekdayCanvas = ref(null)
+const range = ref(Infinity)
+/** Null follows the length of the range. */
+const chosenGrouping = ref(null)
+const period = ref(null)
+const periodItems = ref([])
+const periodEnded = ref(false)
+const loadingPeriod = ref(false)
+const charts = shallowRef([])
+let periodRequest = null
+
+// Noon, so the date does not depend on daylight saving time.
+const toDate = (day) => new Date(`${day}T12:00:00`)
+const formatDay = (day) => toDate(day).toLocaleDateString(undefined, { dateStyle: 'medium' })
+
+const days = computed(() => props.stats.history.slice(-range.value))
+const rangeTotal = computed(() => days.value.reduce((sum, day) => sum + day.total, 0))
+const grouping = computed(() => {
+  if (chosenGrouping.value) return chosenGrouping.value
+  if (days.value.length <= 92) return 'day'
+  return days.value.length <= 731 ? 'week' : 'month'
 })
 
-defineEmits(['close', 'load-item'])
+/** Key of the bar that a day belongs to. Weeks start on Monday. */
+const barKey = (day) => {
+  if (grouping.value === 'day') return day
+  if (grouping.value === 'month') return day.slice(0, 7)
+  const monday = toDate(day)
+  monday.setDate(monday.getDate() - (monday.getDay() + 6) % 7)
+  return monday.toLocaleDateString('sv')
+}
 
-const chartCanvas = ref(null)
-const selectedDay = ref(null)
-const dayItems = ref([])
-const loadingDayItems = ref(false)
-let chartInstance = null
+const barTitle = (from, to) => {
+  if (from === to) return formatDay(from)
+  if (grouping.value === 'month') {
+    return toDate(from).toLocaleDateString(undefined, { month: 'long', year: 'numeric' })
+  }
+  return `${formatDay(from)} – ${formatDay(to)}`
+}
 
-const loadDayItems = async () => {
-  if (!selectedDay.value) {
-    dayItems.value = []
-    return
+const bars = computed(() => {
+  const groups = new Map()
+  for (const day of days.value) {
+    const key = barKey(day.date)
+    if (!groups.has(key)) groups.set(key, { from: day.date, total: 0, text: 0, image: 0, file: 0, other: 0 })
+    const bar = groups.get(key)
+    bar.to = day.date
+    bar.total += day.total
+    KINDS.forEach(({ id }) => { bar[id] += day[id] })
   }
-  
-  const allIds = []
-  for (const type in selectedDay.value.data) {
-    allIds.push(...selectedDay.value.data[type].ids)
-  }
-  
-  if (allIds.length === 0) {
-    dayItems.value = []
-    return
-  }
+  return [...groups.values()].map(bar => ({ ...bar, title: barTitle(bar.from, bar.to) }))
+})
 
-  loadingDayItems.value = true
+const plural = (count, unit) => `${count.toLocaleString()} ${unit}${count === 1 ? '' : 's'}`
+
+const cards = computed(() => {
+  const { stats } = props
+  return [
+    { label: 'Items', value: stats.totalItems.toLocaleString() },
+    { label: 'Times copied', value: stats.totalCopies.toLocaleString() },
+    { label: 'Size', value: formatBytes(stats.totalSize) },
+    { label: 'New items per day', value: stats.averagePerDay.toFixed(1) },
+    {
+      label: 'Busiest day',
+      value: (stats.busiestDay?.total ?? 0).toLocaleString(),
+      detail: stats.busiestDay && formatDay(stats.busiestDay.date)
+    },
+    { label: 'Active days', value: stats.activeDays.toLocaleString(), detail: `of ${plural(stats.history.length, 'day')}` },
+    { label: 'Current streak', value: plural(stats.currentStreak, 'day') },
+    { label: 'Longest streak', value: plural(stats.longestStreak, 'day') }
+  ]
+})
+
+const lists = computed(() => [
+  {
+    title: 'Copied most often',
+    items: props.stats.topCopied.slice(0, LIST_LENGTH),
+    value: item => `${item.copyCount.toLocaleString()}×`
+  },
+  {
+    title: 'Largest',
+    items: props.stats.largest.slice(0, LIST_LENGTH),
+    value: item => formatBytes(item.size)
+  }
+])
+
+const switches = computed(() => [
+  {
+    name: 'range',
+    options: RANGES,
+    value: range.value,
+    select: (value) => {
+      range.value = value
+      chosenGrouping.value = null
+    }
+  },
+  {
+    name: 'grouping',
+    options: GROUPINGS,
+    value: grouping.value,
+    select: (value) => { chosenGrouping.value = value }
+  }
+])
+
+const openItem = (item) => {
+  emit('load-item', item.id)
+  emit('close')
+}
+
+const closePeriod = () => {
+  periodRequest?.abort()
+  period.value = null
+}
+
+const openPeriod = (bar) => {
+  periodRequest?.abort()
+  period.value = bar
+  periodItems.value = []
+  periodEnded.value = false
+  loadPeriodItems()
+}
+
+const loadPeriodItems = async () => {
+  const request = new AbortController()
+  periodRequest = request
+  loadingPeriod.value = true
   try {
-    // Basic chunking to avoid URL length limits
-    const chunks = []
-    let currentChunk = []
-    let currentLength = 0
-    
-    for (const id of allIds) {
-      if (currentLength + id.length > 1500) {
-        chunks.push(currentChunk)
-        currentChunk = []
-        currentLength = 0
-      }
-      currentChunk.push(id)
-      currentLength += id.length + 1
-    }
-    if (currentChunk.length > 0) chunks.push(currentChunk)
-    
-    const results = []
-    for (const chunk of chunks) {
-      const res = await fetch(`${window.location.origin}/items?ids=${chunk.join(',')}`)
-      if (res.ok) {
-        results.push(...await res.json())
-      }
-    }
-    dayItems.value = results
-  } catch (e) {
-    console.error(e)
+    const page = await api('/items', {
+      params: {
+        added_from: period.value.from,
+        added_to: period.value.to,
+        offset: periodItems.value.length,
+        count: PERIOD_PAGE,
+        compact: true
+      },
+      signal: request.signal
+    })
+    periodItems.value.push(...page)
+    periodEnded.value = page.length < PERIOD_PAGE
+  } catch (error) {
+    if (isAbort(error)) return
+    console.error('Failed to load the items:', error)
+    periodEnded.value = true
   } finally {
-    loadingDayItems.value = false
+    if (periodRequest === request) loadingPeriod.value = false
   }
 }
 
-watch(selectedDay, () => {
-  loadDayItems()
+const createBarChart = (canvas, options = {}) => new Chart(canvas, {
+  type: 'bar',
+  data: { labels: [], datasets: [] },
+  options: {
+    animation: false,
+    responsive: true,
+    maintainAspectRatio: false,
+    interaction: { mode: 'index', intersect: false },
+    plugins: { legend: { display: false } },
+    scales: {
+      x: { stacked: true, grid: { display: false }, ticks: { maxRotation: 0, autoSkipPadding: 12 } },
+      y: { stacked: true, beginAtZero: true, ticks: { precision: 0 } }
+    },
+    ...options
+  }
 })
 
-const formatBytes = (bytes) => {
-  if (bytes === 0) return '0 B'
-  const k = 1024
-  const sizes = ['B', 'KB', 'MB', 'GB']
-  const i = Math.floor(Math.log(bytes) / Math.log(k))
-  return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i]
-}
-
-const updateChart = () => {
-  if (!chartCanvas.value || !props.stats?.history) return
-  
-  if (chartInstance) chartInstance.destroy()
-
-  const history = props.stats.history
-  const dates = Object.keys(history).sort()
-  
-  const types = ['text', 'image', 'file', 'other']
-  const datasets = types.map(type => ({
-    label: type.charAt(0).toUpperCase() + type.slice(1),
-    data: dates.map(date => history[date]?.[type]?.count || 0),
-    backgroundColor: type === 'text' ? '#3b82f6' : type === 'image' ? '#10b981' : type === 'file' ? '#a855f7' : '#f59e0b',
-    stack: 'Stack 0',
-  }))
-
-  chartInstance = new Chart(chartCanvas.value, {
-    type: 'bar',
-    data: { labels: dates, datasets },
-    options: {
-      responsive: true,
-      maintainAspectRatio: false,
-      onClick: (e, elements) => {
-        if (elements.length > 0) {
-          const index = elements[0].index
-          const date = dates[index]
-          selectedDay.value = { date, data: history[date] }
+const updateCharts = () => {
+  if (!props.stats || !historyCanvas.value) return
+  if (charts.value.length === 0) {
+    charts.value = [
+      createBarChart(historyCanvas.value, {
+        plugins: { legend: { position: 'bottom' } },
+        onClick: (_, elements) => {
+          const bar = bars.value[elements[0]?.index]
+          if (bar?.total) openPeriod(bar)
         }
-      },
-      plugins: {
-        legend: {
-          position: 'bottom',
-        }
-      }
+      }),
+      createBarChart(hourCanvas.value),
+      createBarChart(weekdayCanvas.value)
+    ]
+  }
+  const { byHour, byWeekday } = props.stats
+  const data = [
+    {
+      labels: bars.value.map(bar => bar.title),
+      datasets: KINDS.map(({ id, label, color }) => ({
+        label,
+        data: bars.value.map(bar => bar[id]),
+        backgroundColor: color
+      }))
+    },
+    {
+      labels: byHour.map((_, hour) => `${String(hour).padStart(2, '0')}:00`),
+      datasets: [{ label: 'New items', data: byHour, backgroundColor: '#3b82f6' }]
+    },
+    {
+      labels: WEEKDAYS,
+      datasets: [{ label: 'New items', data: byWeekday, backgroundColor: '#3b82f6' }]
     }
+  ]
+  charts.value.forEach((chart, index) => {
+    chart.data = data[index]
+    chart.update()
   })
 }
 
-watch(() => props.stats, () => {
-  nextTick(updateChart)
-}, { immediate: true })
+watch([() => props.stats, range, chosenGrouping], updateCharts, { flush: 'post' })
+onMounted(updateCharts)
 
-onMounted(() => {
-  nextTick(updateChart)
+onUnmounted(() => {
+  periodRequest?.abort()
+  charts.value.forEach(chart => chart.destroy())
 })
 </script>
 
 <style scoped>
-.stat-card {
-  @apply p-4 rounded-xl border transition-all;
+.panel {
+  @apply border border-gray-200 rounded-xl p-4;
 }
 
-.stat-card:hover {
-  transform: translateY(-2px);
-  box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1);
+.title {
+  @apply text-sm font-medium text-gray-700;
+}
+
+.row {
+  @apply w-full flex items-center gap-3 px-2 py-1.5 rounded-lg text-xs text-gray-700 hover:bg-gray-50;
 }
 
 .spinner {
@@ -230,4 +367,3 @@ onMounted(() => {
   to { transform: rotate(360deg); }
 }
 </style>
-

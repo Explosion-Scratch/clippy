@@ -74,7 +74,6 @@ impl ClipboardPlugin for FilesPlugin {
             entry_kind: self.entry_kind(),
             priority: self.priority(),
             summary,
-            search_text: Some(joined),
             files,
             metadata: json!({
                 "entries": snapshot.files.clone(),
@@ -87,9 +86,9 @@ impl ClipboardPlugin for FilesPlugin {
     fn to_clipboard_items(
         &self,
         ctx: &PluginContext<'_>,
-    ) -> Result<Vec<clipboard_rs::common::ClipboardContent>> {
-        let urls = collect_urls(ctx)?;
-        Ok(vec![clipboard_rs::common::ClipboardContent::Files(urls)])
+    ) -> Result<Vec<crate::clipboard::mac::ClipboardContent>> {
+        let paths = collect_paths(ctx)?;
+        Ok(vec![crate::clipboard::mac::ClipboardContent::Files(paths)])
     }
 
     fn display_content(&self, ctx: &PluginContext<'_>) -> Result<DisplayContent> {
@@ -180,7 +179,6 @@ impl ClipboardPlugin for FilesPlugin {
             entry_kind: self.entry_kind(),
             priority: self.priority(),
             summary,
-            search_text: Some(joined),
             files,
             metadata: json!({
                 "entries": records,
@@ -190,14 +188,9 @@ impl ClipboardPlugin for FilesPlugin {
         };
         capture.finalize_metadata();
 
-        let urls = paths
-            .iter()
-            .map(|path| format!("file://{}", path))
-            .collect::<Vec<_>>();
-
         Ok(PluginImport {
             capture,
-            clipboard_contents: vec![clipboard_rs::common::ClipboardContent::Files(urls)],
+            clipboard_contents: vec![crate::clipboard::mac::ClipboardContent::Files(paths)],
         })
     }
 
@@ -213,9 +206,17 @@ impl ClipboardPlugin for FilesPlugin {
         let entries = collect_entries(ctx)?;
         let mut file_items = Vec::new();
         for entry in entries {
-            let name = entry.get("name").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+            let name = entry
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
             let size_bytes = entry.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
-            let source_path = entry.get("source_path").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+            let source_path = entry
+                .get("source_path")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
 
             file_items.push(json!({
                 "name": name,
@@ -252,15 +253,6 @@ fn collect_paths(ctx: &PluginContext<'_>) -> Result<Vec<String>> {
         }
     }
     Ok(paths)
-}
-
-fn collect_urls(ctx: &PluginContext<'_>) -> Result<Vec<String>> {
-    collect_paths(ctx).map(|paths| {
-        paths
-            .into_iter()
-            .map(|path| format!("file://{}", path))
-            .collect()
-    })
 }
 
 fn entry_count(ctx: &PluginContext<'_>) -> usize {

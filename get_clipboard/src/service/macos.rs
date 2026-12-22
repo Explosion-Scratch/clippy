@@ -1,42 +1,64 @@
 use super::ServiceStatus;
 use crate::config::io::resolve_paths;
-use crate::util::time;
-use anyhow::{Result, anyhow, bail};
-use directories::BaseDirs;
+use crate::config::model::home_dir;
+use anyhow::{Context, Result, bail, ensure};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
 const LABEL: &str = "com.tjs.get_clipboard";
 
+/// Labels used by earlier versions. Their agents would run a second watcher.
+const LEGACY_LABELS: [&str; 1] = ["com.clippy.get_clipboard"];
+
+/// Install and start the agent. Nothing is restarted when the agent is
+/// already running with the same configuration.
 pub fn install_agent() -> Result<()> {
-    let plist_path = agent_plist_path()?;
+    remove_legacy_agents()?;
+    let plist_path = agent_plist_path(LABEL)?;
     let content = build_plist()?;
+    let is_current = fs::read_to_string(&plist_path).is_ok_and(|existing| existing == content);
+    if is_current && is_loaded(LABEL) {
+        // The binary may have been replaced by an update.
+        let target = format!("gui/{}/{LABEL}", user_id()?);
+        run_launchctl(&["kickstart", "-k", &target])?;
+        println!("Launch agent {LABEL} is installed");
+        return Ok(());
+    }
+
     if let Some(dir) = plist_path.parent() {
         fs::create_dir_all(dir)?;
     }
-    
-    // Try to unload first to ensure we can update
-    if plist_path.exists() {
-        let _ = run_launchctl(["unload", plist_path.to_string_lossy().as_ref()]);
+    if is_loaded(LABEL) {
+        let _ = run_launchctl(&["unload", &plist_path.to_string_lossy()]);
     }
-
-    fs::write(&plist_path, content)?;
-    run_launchctl(["load", "-w", plist_path.to_string_lossy().as_ref()])?;
-    println!(
-        "Installed launch agent {} at {}",
-        LABEL,
-        plist_path.display()
-    );
+    fs::write(&plist_path, content)
+        .with_context(|| format!("Failed to write {}", plist_path.display()))?;
+    run_launchctl(&["load", "-w", &plist_path.to_string_lossy()])?;
+    println!("Installed launch agent {LABEL} at {}", plist_path.display());
     println!("Service logs: {}", log_file_path()?.display());
     Ok(())
 }
 
+fn remove_legacy_agents() -> Result<()> {
+    for label in LEGACY_LABELS {
+        let plist_path = agent_plist_path(label)?;
+        if plist_path.exists() {
+            let _ = run_launchctl(&["unload", "-w", &plist_path.to_string_lossy()]);
+            fs::remove_file(&plist_path)
+                .with_context(|| format!("Failed to remove {}", plist_path.display()))?;
+        }
+    }
+    Ok(())
+}
+
 pub fn uninstall_agent() -> Result<()> {
-    let plist_path = agent_plist_path()?;
+    remove_legacy_agents()?;
+    let plist_path = agent_plist_path(LABEL)?;
     if plist_path.exists() {
-        let _ = run_launchctl(["unload", "-w", plist_path.to_string_lossy().as_ref()]);
-        fs::remove_file(&plist_path)?;
+        let _ = run_launchctl(&["unload", "-w", &plist_path.to_string_lossy()]);
+        fs::remove_file(&plist_path)
+            .with_context(|| format!("Failed to remove {}", plist_path.display()))?;
         println!("Removed launch agent {}", plist_path.display());
     } else {
         println!("Launch agent not installed");
@@ -45,70 +67,54 @@ pub fn uninstall_agent() -> Result<()> {
 }
 
 pub fn start_agent() -> Result<()> {
-    let plist_path = agent_plist_path()?;
-    if !plist_path.exists() {
-        bail!("Service is not installed. Run `get_clipboard service install` first.");
-    }
-    
-    let is_running = Command::new("launchctl")
-        .args(["list", LABEL])
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false);
-    
-    if is_running {
-        println!("Launch agent {} is already running", LABEL);
+    let plist_path = installed_plist()?;
+    if is_loaded(LABEL) {
+        println!("Launch agent {LABEL} is already running");
         return Ok(());
     }
-    
-    println!("Starting launch agent {}", LABEL);
-    run_launchctl(["load", "-w", plist_path.to_string_lossy().as_ref()])
+    println!("Starting launch agent {LABEL}");
+    run_launchctl(&["load", "-w", &plist_path.to_string_lossy()])
 }
 
 pub fn stop_agent() -> Result<()> {
-    let plist_path = agent_plist_path()?;
-    if !plist_path.exists() {
-        bail!("Service is not installed");
-    }
-    println!("Stopping launch agent {}", LABEL);
-    let _ = run_launchctl(["stop", LABEL]);
-    run_launchctl(["unload", plist_path.to_string_lossy().as_ref()])
+    let plist_path = installed_plist()?;
+    println!("Stopping launch agent {LABEL}");
+    run_launchctl(&["unload", &plist_path.to_string_lossy()])
 }
 
 pub fn service_status() -> Result<ServiceStatus> {
-    let plist_path = agent_plist_path()?;
+    let plist_path = agent_plist_path(LABEL)?;
     let installed = plist_path.exists();
-    let running = if installed {
-        Command::new("launchctl")
-            .args(["list", LABEL])
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(false)
-    } else {
-        false
-    };
+    Ok(ServiceStatus {
+        installed,
+        running: installed && is_loaded(LABEL),
+        details: vec![
+            ("label".into(), LABEL.into()),
+            ("plist".into(), plist_path.display().to_string()),
+            ("log".into(), log_file_path()?.display().to_string()),
+        ],
+    })
+}
 
-    let mut status = ServiceStatus::new(installed, running)
-        .with_detail("label", LABEL)
-        .with_detail("plist", plist_path.to_string_lossy())
-        .with_detail("log", log_file_path()?.to_string_lossy());
+fn installed_plist() -> Result<PathBuf> {
+    let plist_path = agent_plist_path(LABEL)?;
+    ensure!(
+        plist_path.exists(),
+        "Service is not installed. Run `get_clipboard service install` first."
+    );
+    Ok(plist_path)
+}
 
-    if installed {
-        if let Ok(output) = Command::new("launchctl").args(["list", LABEL]).output() {
-            if !output.stdout.is_empty() {
-                let snippet = String::from_utf8_lossy(&output.stdout)
-                    .lines()
-                    .take(5)
-                    .collect::<Vec<_>>()
-                    .join(" | ");
-                if !snippet.is_empty() {
-                    status.details.push(("launchctl".into(), snippet));
-                }
-            }
-        }
-    }
+fn is_loaded(label: &str) -> bool {
+    Command::new("launchctl")
+        .args(["list", label])
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
 
-    Ok(status)
+fn user_id() -> Result<u32> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(fs::metadata(home_dir()?)?.uid())
 }
 
 pub fn print_logs(lines: usize, follow: bool) -> Result<()> {
@@ -127,47 +133,59 @@ pub fn print_logs(lines: usize, follow: bool) -> Result<()> {
     }
     command.arg(log_path.to_string_lossy().as_ref());
     let status = command.status()?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(anyhow!("tail exited with status {}", status))
-    }
+    ensure!(status.success(), "tail exited with status {status}");
+    Ok(())
 }
 
-fn agent_plist_path() -> Result<PathBuf> {
-    let dirs = BaseDirs::new().ok_or_else(|| anyhow!("Missing base directories"))?;
-    Ok(dirs
-        .home_dir()
+fn agent_plist_path(label: &str) -> Result<PathBuf> {
+    Ok(home_dir()?
         .join("Library/LaunchAgents")
-        .join("com.tjs.get_clipboard.plist"))
+        .join(format!("{label}.plist")))
 }
 
 fn build_plist() -> Result<String> {
-    let exe = std::env::current_exe()?;
-    let paths = resolve_paths();
-    fs::create_dir_all(&paths.config_dir)?;
-    let log_path = paths.config_dir.join("service.log");
-    let now = time::format_human(time::now());
-    // Using 'watch' command instead of 'api' for the background service
+    let exe = std::env::current_exe().context("Failed to locate the get_clipboard binary")?;
+    let log_path = log_file_path()?;
+    if let Some(dir) = log_path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let exe = html_escape::encode_text(&exe.to_string_lossy()).into_owned();
+    let log = html_escape::encode_text(&log_path.to_string_lossy()).into_owned();
     Ok(format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n    <key>Label</key>\n    <string>{LABEL}</string>\n    <key>ProgramArguments</key>\n    <array>\n        <string>{}</string>\n        <string>watch</string>\n    </array>\n    <key>RunAtLoad</key>\n    <true/>\n    <key>KeepAlive</key>\n    <true/>\n    <key>StandardErrorPath</key>\n    <string>{}</string>\n    <key>StandardOutPath</key>\n    <string>{}</string>\n    <key>EnvironmentVariables</key>\n    <dict>\n        <key>GET_CLIPBOARD_STARTED</key>\n        <string>{}</string>\n    </dict>\n</dict>\n</plist>\n",
-        exe.to_string_lossy(),
-        log_path.to_string_lossy(),
-        log_path.to_string_lossy(),
-        now
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{LABEL}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{exe}</string>
+        <string>watch</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardErrorPath</key>
+    <string>{log}</string>
+    <key>StandardOutPath</key>
+    <string>{log}</string>
+</dict>
+</plist>
+"#
     ))
 }
 
 fn log_file_path() -> Result<PathBuf> {
-    let paths = resolve_paths();
-    Ok(paths.config_dir.join("service.log"))
+    Ok(resolve_paths()?.config_dir.join("service.log"))
 }
 
-fn run_launchctl<const N: usize>(args: [&str; N]) -> Result<()> {
-    let status = Command::new("launchctl").args(args).status()?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(anyhow!("launchctl exited with status {}", status))
+fn run_launchctl(args: &[&str]) -> Result<()> {
+    let output = Command::new("launchctl").args(args).output()?;
+    if !output.status.success() {
+        let message = String::from_utf8_lossy(&output.stderr);
+        bail!("launchctl {} failed: {}", args.join(" "), message.trim());
     }
+    Ok(())
 }

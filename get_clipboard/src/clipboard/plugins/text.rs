@@ -1,18 +1,21 @@
 use std::fs;
 
 use anyhow::{Result, anyhow};
-use once_cell::sync::Lazy;
 use regex::Regex;
 use serde_json::json;
+use std::sync::LazyLock;
 
-static COLOR_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)^#([0-9a-f]{3}|[0-9a-f]{6})$|^rgb\s*\(|^rgba\s*\(|^hsl\s*\(|^hsla\s*\(")
-        .expect("Invalid color regex pattern")
+static COLOR_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)^(#([0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})|(rgb|hsl)a?\s*\([\d\s.,%/a-z-]+\))$",
+    )
+    .ok()
 });
 
 use crate::clipboard::snapshot::ClipboardSnapshot;
 use crate::clipboard::snapshot::{FileOutput, truncate_summary};
 use crate::data::model::EntryKind;
+use crate::util::text::collapse_whitespace;
 
 use super::{
     ClipboardJsonFormat, ClipboardPlugin, DisplayContent, PluginCapture, PluginContext,
@@ -69,7 +72,6 @@ impl ClipboardPlugin for TextPlugin {
             entry_kind: self.entry_kind(),
             priority: self.priority(),
             summary: Some(truncate_summary(text)),
-            search_text: Some(text.clone()),
             files,
             metadata: json!({
                 "length": text.chars().count(),
@@ -82,9 +84,9 @@ impl ClipboardPlugin for TextPlugin {
     fn to_clipboard_items(
         &self,
         ctx: &PluginContext<'_>,
-    ) -> Result<Vec<clipboard_rs::common::ClipboardContent>> {
+    ) -> Result<Vec<crate::clipboard::mac::ClipboardContent>> {
         let text = read_text(ctx)?;
-        Ok(vec![clipboard_rs::common::ClipboardContent::Text(text)])
+        Ok(vec![crate::clipboard::mac::ClipboardContent::Text(text)])
     }
 
     fn display_content(&self, ctx: &PluginContext<'_>) -> Result<DisplayContent> {
@@ -113,7 +115,6 @@ impl ClipboardPlugin for TextPlugin {
             entry_kind: self.entry_kind(),
             priority: self.priority(),
             summary: Some(truncate_summary(&text)),
-            search_text: Some(text.clone()),
             files,
             metadata: json!({
                 "length": text.chars().count(),
@@ -125,7 +126,7 @@ impl ClipboardPlugin for TextPlugin {
 
         Ok(PluginImport {
             capture,
-            clipboard_contents: vec![clipboard_rs::common::ClipboardContent::Text(text)],
+            clipboard_contents: vec![crate::clipboard::mac::ClipboardContent::Text(text)],
         })
     }
 
@@ -142,8 +143,8 @@ impl ClipboardPlugin for TextPlugin {
             ctx.metadata.summary.clone()
         } else {
             read_text(ctx).ok().map(|text| {
-                let cleaned = text.replace('\n', " ").replace('\r', " ");
-                cleaned.chars().take(4000).collect()
+                let head: String = text.chars().take(4000).collect();
+                collapse_whitespace(&head)
             })
         }
     }
@@ -153,19 +154,25 @@ impl ClipboardPlugin for TextPlugin {
         let trimmed = text_content.trim();
         let is_svg = trimmed.starts_with("<svg") && trimmed.ends_with("</svg>");
 
-        let is_color = COLOR_RE.is_match(trimmed);
+        let is_color = COLOR_RE.as_ref().is_some_and(|re| re.is_match(trimmed));
 
+        // Laying out megabytes of text would freeze the preview.
+        let (shown, is_truncated) = clip_preview(&text_content);
         let content = if is_svg {
             text_content.clone()
         } else {
-            html_escape::encode_text(&text_content).to_string()
+            html_escape::encode_text(shown).to_string()
         };
 
-        let is_url = !is_svg && !is_color && (trimmed.starts_with("http://") || trimmed.starts_with("https://"));
+        let is_url = !is_svg
+            && !is_color
+            && (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+            && !trimmed.contains(char::is_whitespace);
 
         let mut result = json!({
             "content": content,
             "raw_text": text_content,
+            "is_truncated": is_truncated && !is_svg,
             "is_svg": is_svg,
             "is_color": is_color,
             "color_value": if is_color { trimmed } else { "" },
@@ -175,15 +182,18 @@ impl ClipboardPlugin for TextPlugin {
 
         if is_url {
             if let Ok(url) = url::Url::parse(trimmed) {
-                if let Ok(preview) = crate::website_fetcher::fetch_website_data(&url) {
+                if let Some(preview) = crate::website_fetcher::fetch_website_data(&url) {
                     if let Some(obj) = result.as_object_mut() {
-                        obj.insert("link_preview".to_string(), json!({
-                            "title": preview.title,
-                            "description": preview.description,
-                            "image": preview.og_image,
-                            "favicon": preview.favicon,
-                            "url": trimmed
-                        }));
+                        obj.insert(
+                            "link_preview".to_string(),
+                            json!({
+                                "title": preview.title,
+                                "description": preview.description,
+                                "image": preview.image,
+                                "favicon": preview.favicon,
+                                "url": trimmed
+                            }),
+                        );
                     }
                 }
             }
@@ -203,4 +213,12 @@ fn read_text(ctx: &PluginContext<'_>) -> Result<String> {
             .map_err(|err| anyhow!("Failed to read {}: {err}", fallback.display()));
     }
     Err(anyhow!("text content not available"))
+}
+
+fn clip_preview(text: &str) -> (&str, bool) {
+    const MAX_PREVIEW_CHARS: usize = 100_000;
+    match text.char_indices().nth(MAX_PREVIEW_CHARS) {
+        Some((end, _)) => (&text[..end], true),
+        None => (text, false),
+    }
 }

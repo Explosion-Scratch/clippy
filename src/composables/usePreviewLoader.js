@@ -1,118 +1,66 @@
-import { ref, toValue } from "vue";
+import { ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 
+/** Most previews arrive faster than this, so the old one stays until then. */
+const SLOW_AFTER_MS = 120;
+const MAX_TEXT_CHARS = 20000;
+
 /**
- * Composable for loading preview content with fast text-first loading.
- * Handles abort logic for switching items and proper request coordination.
- * 
- * @returns {Object} Preview loading state and methods
+ * Loads previews. Only the latest one counts: starting another load, or
+ * cancelling, also stops the work in the backend.
  */
 export function usePreviewLoader() {
-    const isLoading = ref(false);
+    const isSlow = ref(false);
     const loadingText = ref("");
-    const previewData = ref(null);
     const error = ref(null);
-    const currentItemId = ref(null);
-    
-    let textAbortController = null;
-    let previewAbortController = null;
-    let currentRequestId = 0;
+    let latest = 0;
+    let slowTimer = null;
 
-    function abortAllRequests() {
-        if (textAbortController) {
-            textAbortController.abort();
-            textAbortController = null;
-        }
-        if (previewAbortController) {
-            previewAbortController.abort();
-            previewAbortController = null;
-        }
+    function finish() {
+        clearTimeout(slowTimer);
+        isSlow.value = false;
+        loadingText.value = "";
     }
 
-    function reset() {
-        abortAllRequests();
-        isLoading.value = false;
-        loadingText.value = "";
-        previewData.value = null;
+    function cancel() {
+        latest++;
+        finish();
         error.value = null;
-        currentItemId.value = null;
+        invoke("cancel_preview").catch(() => {});
     }
 
-    async function load(itemIdOrRef) {
-        const itemId = toValue(itemIdOrRef);
-        
-        abortAllRequests();
-        
-        if (!itemId) {
-            reset();
-            return null;
-        }
-
-        const requestId = ++currentRequestId;
-        currentItemId.value = itemId;
-        isLoading.value = true;
-        loadingText.value = "";
-        previewData.value = null;
-        error.value = null;
-
-        textAbortController = new AbortController();
-        previewAbortController = new AbortController();
-        const textSignal = textAbortController.signal;
-        const previewSignal = previewAbortController.signal;
-
-        const textPromise = invoke("get_item_text", { id: itemId })
-            .then(data => {
-                if (textSignal.aborted || requestId !== currentRequestId) return;
-                if (data?.text && isLoading.value) {
-                    loadingText.value = data.text;
-                }
-            })
-            .catch(() => {});
-
-        const previewPromise = invoke("get_preview_content", { id: itemId })
-            .then(data => {
-                if (previewSignal.aborted || requestId !== currentRequestId) return null;
-                
-                if (textAbortController) {
-                    textAbortController.abort();
-                    textAbortController = null;
-                }
-                
-                return data;
-            })
-            .catch(e => {
-                if (previewSignal.aborted || requestId !== currentRequestId) return null;
-                console.error("Failed to fetch preview:", e);
-                error.value = "Failed to load preview";
-                return null;
-            });
-
+    /** Show the plain text while the formatted preview takes long. */
+    async function showText(id, request) {
+        isSlow.value = true;
         try {
-            const data = await previewPromise;
-            
-            if (requestId !== currentRequestId) return null;
-            
-            if (data) {
-                previewData.value = data;
-                loadingText.value = "";
+            const { text } = await invoke("get_item_text", { id });
+            if (request === latest && isSlow.value) {
+                loadingText.value = (text ?? "").slice(0, MAX_TEXT_CHARS);
             }
-            
-            return data;
-        } finally {
-            if (requestId === currentRequestId) {
-                isLoading.value = false;
-            }
+        } catch {
+            // The formatted preview reports what went wrong.
         }
     }
 
-    return {
-        isLoading,
-        loadingText,
-        previewData,
-        error,
-        currentItemId,
-        load,
-        reset,
-        abortAllRequests
-    };
+    /** Resolves to null when the preview failed or is no longer needed. */
+    async function load(id) {
+        const request = ++latest;
+        finish();
+        error.value = null;
+        slowTimer = setTimeout(() => showText(id, request), SLOW_AFTER_MS);
+        try {
+            const preview = await invoke("get_preview_content", { id });
+            return request === latest ? preview : null;
+        } catch (e) {
+            if (request === latest) {
+                console.error("Failed to load the preview:", e);
+                error.value = "This item can't be previewed.";
+            }
+            return null;
+        } finally {
+            if (request === latest) finish();
+        }
+    }
+
+    return { isSlow, loadingText, error, load, cancel };
 }

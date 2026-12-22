@@ -22,12 +22,6 @@ pub struct FilterFlags {
     pub rtf: bool,
 }
 
-impl FilterFlags {
-    pub fn is_empty(&self) -> bool {
-        !self.text && !self.image && !self.file && !self.html && !self.rtf
-    }
-}
-
 #[derive(Subcommand, Debug, Clone)]
 pub enum Command {
     #[command(about = "Interactive TUI for browsing and selecting clipboard items")]
@@ -37,21 +31,27 @@ pub enum Command {
     },
     #[command(about = "Copy a clipboard item back to the clipboard")]
     Copy {
-        #[arg(default_value = "0", help = "Item selector (index, hash, or search term)")]
+        #[arg(
+            default_value = "0",
+            help = "Item selector (index, hash, or search term)"
+        )]
         selector: String,
         #[command(flatten)]
         filters: FilterFlags,
     },
     #[command(about = "Delete a clipboard item")]
     Delete {
-        #[arg(default_value = "0", help = "Item selector (index, hash, or search term)")]
+        #[arg(help = "Item to delete (index or hash)")]
         selector: String,
         #[command(flatten)]
         filters: FilterFlags,
     },
     #[command(about = "Show details of a clipboard item")]
     Show {
-        #[arg(default_value = "0", help = "Item selector (index, hash, or search term)")]
+        #[arg(
+            default_value = "0",
+            help = "Item selector (index, hash, or search term)"
+        )]
         selector: String,
         #[command(flatten)]
         filters: FilterFlags,
@@ -72,7 +72,10 @@ pub enum Command {
     History(HistoryArgs),
     #[command(about = "Copy item to clipboard and paste it")]
     Paste {
-        #[arg(default_value = "0", help = "Item selector (index, hash, or search term)")]
+        #[arg(
+            default_value = "0",
+            help = "Item selector (index, hash, or search term)"
+        )]
         selector: String,
         #[command(flatten)]
         filters: FilterFlags,
@@ -127,7 +130,12 @@ pub enum ServiceAction {
     Status,
     #[command(about = "View service logs")]
     Logs {
-        #[arg(short = 'n', long, default_value_t = 200, help = "Number of log lines to show")]
+        #[arg(
+            short = 'n',
+            long,
+            default_value_t = 200,
+            help = "Number of log lines to show"
+        )]
         lines: usize,
         #[arg(short, long, help = "Follow log output in real-time")]
         follow: bool,
@@ -149,6 +157,11 @@ pub enum DirCommand {
         #[arg(help = "New data directory path")]
         path: PathBuf,
     },
+    #[command(about = "Merge the items of another data directory into this one")]
+    Import {
+        #[arg(help = "Data directory to read; it is not changed")]
+        path: PathBuf,
+    },
     #[command(about = "Move data to a new directory")]
     Move {
         #[arg(help = "New data directory path")]
@@ -164,16 +177,22 @@ pub struct HistoryArgs {
     pub query: Option<String>,
     #[arg(long, value_enum, help = "Filter by item type")]
     pub kind: Option<EntryKind>,
-    #[arg(long, help = "Filter items from this date (YYYY-MM-DD or relative like '1d')")]
+    #[arg(
+        long,
+        help = "Filter items from this date (YYYY-MM-DD or an age like '12h' or '7d')"
+    )]
     pub from: Option<String>,
-    #[arg(long, help = "Filter items until this date (YYYY-MM-DD or relative like '1d')")]
+    #[arg(
+        long,
+        help = "Filter items until this date (YYYY-MM-DD or an age like '12h' or '7d')"
+    )]
     pub to: Option<String>,
     #[arg(long, help = "Include full content in JSON output")]
     pub full: bool,
     #[arg(long, help = "Treat query as a regular expression")]
     pub regex: bool,
-    #[arg(long, value_enum, help = "Sort order")]
-    pub sort: Option<HistorySort>,
+    #[arg(long, value_enum, default_value = "date", help = "Sort order")]
+    pub sort: HistorySort,
     #[command(flatten)]
     pub filters: FilterFlags,
     #[arg(long, help = "Output in JSON format")]
@@ -182,7 +201,7 @@ pub struct HistoryArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct SearchArgs {
-    #[arg(help = "Search query (supports operators like type:image)")]
+    #[arg(help = "Words to find, or @link, @email, @image, @file, @html, @color, @path")]
     pub query: String,
     #[arg(short, long, help = "Maximum number of results")]
     pub limit: Option<usize>,
@@ -190,8 +209,8 @@ pub struct SearchArgs {
     pub full: bool,
     #[arg(long, help = "Treat query as a regular expression")]
     pub regex: bool,
-    #[arg(long, value_enum, help = "Sort order")]
-    pub sort: Option<SearchSort>,
+    #[arg(long, value_enum, default_value = "date", help = "Sort order")]
+    pub sort: SearchSort,
     #[command(flatten)]
     pub filters: FilterFlags,
     #[arg(long, help = "Output in JSON format")]
@@ -202,6 +221,8 @@ pub struct SearchArgs {
 pub struct ApiArgs {
     #[arg(long, default_value_t = 3016, help = "Port to listen on")]
     pub port: u16,
+    #[arg(long, hide = true, help = "Exit when standard input closes")]
+    pub exit_with_parent: bool,
 }
 
 #[derive(Debug, Clone, ValueEnum)]
@@ -212,8 +233,9 @@ pub enum EntryKind {
     Other,
 }
 
-#[derive(Debug, Clone, ValueEnum)]
+#[derive(Debug, Clone, Copy, Default, ValueEnum)]
 pub enum HistorySort {
+    #[default]
     Date,
     Copies,
     Type,

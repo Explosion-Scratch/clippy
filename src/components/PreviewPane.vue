@@ -1,333 +1,193 @@
 <script setup>
 import { ref, watch, nextTick, onUnmounted, onMounted, computed } from "vue";
 import { invoke } from "@tauri-apps/api/core";
+import { usePreviewLoader } from "../composables";
 import { showToast } from "../utils/ui";
 import PreviewFooter from "./PreviewFooter.vue";
 
-const EDIT_SAVE_TIMEOUT_MS = 10000;
-
 const props = defineProps({
-    itemId: {
-        type: String,
-        default: null
-    },
+    itemId: { type: String, default: null },
     keyboardState: {
         type: Object,
-        default: () => ({ currentlyPressed: [], itemShortcuts: [] })
+        default: () => ({ currentlyPressed: [], itemShortcuts: [] }),
     },
-    isInline: {
-        type: Boolean,
-        default: false
-    }
+    isInline: { type: Boolean, default: false },
 });
 
+/** Emitted with the id of the edited item, which replaces the original. */
 const emit = defineEmits(["refresh"]);
 
-import { usePreviewLoader } from "../composables";
+const { isSlow, loadingText, error: loadError, load, cancel } = usePreviewLoader();
 
-// ... (props and emits remain)
-
-const { 
-    isLoading, 
-    loadingText, 
-    previewData, 
-    error: loaderError, 
-    currentItemId,
-    load, 
-    reset: resetLoader 
-} = usePreviewLoader();
-
-const previewContent = ref("");
-// isLoading and loadingText are now from composable
-const error = ref(null); // Local error for edit/save actions, separate from loader error
+/** The preview on screen: `{ id, html, text, isEditable }`. */
+const preview = ref(null);
 const isEditing = ref(false);
-const editedText = ref("");
-const originalText = ref("");
-const plainTextContent = ref("");
-const isEditable = ref(true);
-const itemKind = ref("text");
-const frameRef = ref(null);
 const isSaving = ref(false);
+const editedText = ref("");
+const saveError = ref(null);
+const frameRef = ref(null);
 const editTextareaRef = ref(null);
 
-const activeError = computed(() => error.value || loaderError.value);
+// While the next preview loads, the previous one is still visible.
+const canEdit = computed(
+    () => !!preview.value?.isEditable && preview.value.id === props.itemId && !loadError.value,
+);
+const showsPlainText = computed(
+    () => props.keyboardState.currentlyPressed.includes("Alt") && !!preview.value?.text,
+);
 
-const isAltPressed = computed(() => {
-    const pressed = props.keyboardState.currentlyPressed || [];
-    return pressed.includes('Alt');
-});
-
-let frameDblHandler = null;
-let messageHandler = null;
-
-function resetState() {
-    resetLoader();
-    previewContent.value = "";
-    error.value = null;
-    isEditing.value = false;
-    editedText.value = "";
-    originalText.value = "";
-    plainTextContent.value = "";
-    itemKind.value = "text";
-    isEditable.value = true;
-    isSaving.value = false;
+/** Add the accent color of the app to the document of a preview. */
+function styleFrame(html) {
+    const root = getComputedStyle(document.documentElement);
+    const variables = ["--accent", "--accent-transparent"]
+        .map((name) => `${name}: ${root.getPropertyValue(name)};`)
+        .join(" ");
+    return html
+        .replace("<html", '<html class="compact"')
+        .replace("</head>", () => `<style>:root { ${variables} }</style></head>`);
 }
 
-// ... (startEdit, cancelEdit remain same)
+async function loadPreview(id) {
+    cancelEdit();
+    if (!id) {
+        cancel();
+        preview.value = null;
+        return;
+    }
+    const result = await load(id);
+    if (!result) return;
+    const formats = result.formatsOrder.map((format) => result.data[format]).filter(Boolean);
+    const plainText = result.data.text?.text;
+    preview.value = {
+        id,
+        html: styleFrame(formats.find((format) => format.html)?.html ?? ""),
+        text: plainText ?? formats.find((format) => format.text)?.text ?? "",
+        isEditable: result.kind !== "file" && result.kind !== "image" && !!plainText,
+    };
+}
+
+watch(() => props.itemId, loadPreview, { immediate: true });
+
+async function setEditing(editing) {
+    isEditing.value = editing;
+    try {
+        await invoke("set_editing", { editing });
+    } catch (e) {
+        console.error("Failed to change the focus:", e);
+    }
+}
+
+async function startEdit() {
+    if (!canEdit.value || isEditing.value) return;
+    const { id } = preview.value;
+    // The preview only contains the beginning of long texts.
+    const text = await invoke("get_item_text", { id })
+        .then((response) => response.text)
+        .catch(() => null);
+    if (text === null || id !== props.itemId) return;
+    saveError.value = null;
+    editedText.value = text;
+    await setEditing(true);
+    await nextTick();
+    editTextareaRef.value?.focus();
+}
+
+function cancelEdit() {
+    if (!isEditing.value) return;
+    saveError.value = null;
+    setEditing(false);
+}
 
 async function saveEdit() {
-    if (!currentItemId.value || isSaving.value) return;
-    
+    if (isSaving.value) return;
     isSaving.value = true;
-    error.value = null;
-    
+    saveError.value = null;
     try {
-        const responseJson = await invoke("edit_item", { 
-            id: currentItemId.value, 
-            formats: { text: editedText.value } 
+        const edited = await invoke("edit_item", {
+            id: props.itemId,
+            formats: { text: editedText.value },
         });
-        const newItem = JSON.parse(responseJson);
-        const newId = newItem.hash || newItem.id || currentItemId.value;
-        
-        isEditing.value = false;
-        originalText.value = editedText.value;
-        
-        emit("refresh", newId);
-        await loadPreview(newId);
+        await setEditing(false);
+        emit("refresh", edited.id);
     } catch (e) {
-        console.error("Failed to save edit:", e);
-        error.value = "Failed to save changes. Please try again.";
+        console.error("Failed to save the edited item:", e);
+        saveError.value = "The changes could not be saved. Please try again.";
     } finally {
         isSaving.value = false;
     }
 }
 
-// abortPreviousRequest removed (handled by composable)
-
-async function loadPreview(id) {
-    if (!id) {
-        resetState();
-        return;
-    }
-
-    // Reset local view state before loading (but composable handles its own state)
-    error.value = null;
-    isEditing.value = false;
-    previewContent.value = "";
-    
-    // Load data using composable
-    // The composable handles fast text loading and aborts automatically
-    const data = await load(id);
-
-    if (!data) return; // Aborted or failed
-
-    try {
-        itemKind.value = data.kind || "text";
-        isEditable.value = itemKind.value !== "file" && itemKind.value !== "image";
-
-        const formatsOrder = data.formatsOrder || [];
-        const dataMap = data.data || {};
-
-        let html = "";
-        let text = "";
-        let pureText = "";
-        for (const formatId of formatsOrder) {
-            const formatData = dataMap[formatId];
-            if (!formatData) continue;
-            if (!html && formatData.html) html = formatData.html;
-            if (!text && formatData.text) text = formatData.text;
-            if (!pureText && formatId === "text" && formatData.text) {
-                pureText = formatData.text;
-            }
-        }
-
-        if (html) {
-            html = sanitizePreviewHtml(html, id);
-        }
-
-        // Check if we became stale during processing (unlikely with await but good safety)
-        if (currentItemId.value !== id) return;
-
-        previewContent.value = html || "<div class='empty'>No preview available</div>";
-        plainTextContent.value = pureText || text || "";
-        originalText.value = plainTextContent.value;
-        editedText.value = plainTextContent.value;
-
-        await nextTick();
-    } catch (e) {
-        console.error("Failed to process preview:", e);
-        error.value = "Failed to process preview";
-    }
-}
-
-function sanitizePreviewHtml(html, id) {
-    html = html.replace('<html>', '<html class="compact">');
-    
-    const accent = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#20b2aa';
-    const accentTransparent = getComputedStyle(document.documentElement).getPropertyValue('--accent-transparent').trim() || 'rgba(32, 178, 170, 0.25)';
-    
-    const accentStyle = `<style>:root { --accent: ${accent}; --accent-transparent: ${accentTransparent}; }</style>`;
-    
-    const dblScript = `<` + 'script' + `>
-document.addEventListener('dblclick', (e) => {
-    e.preventDefault();
-    try { parent.postMessage({ type: 'preview-dblclick', id: '${id}' }, '*'); } catch (_) {}
-});
-</` + 'script' + `>`;
-    
-    if (html.includes("</head>")) {
-        html = html.replace("</head>", `${accentStyle}</head>`);
-    } else if (html.includes("<body")) {
-        html = html.replace("<body", `${accentStyle}<body`);
-    } else {
-        html = `${accentStyle}${html}`;
-    }
-    
-    html = html.includes("</body>") 
-        ? html.replace("</body>", `${dblScript}</body>`) 
-        : `${html}${dblScript}`;
-    
-    return html;
-}
-
-watch(() => props.itemId, (id) => {
-    loadPreview(id);
-}, { immediate: true });
-
-function attachFrameDblclick() {
-    if (!frameRef.value) return;
-    
-    const doc = frameRef.value.contentDocument || frameRef.value.contentWindow?.document;
-    if (!doc || !doc.body) return;
-    
-    if (frameDblHandler) {
-        doc.removeEventListener("dblclick", frameDblHandler);
-    }
-    
-    frameDblHandler = (event) => {
-        event.preventDefault();
-        event.stopPropagation();
+function handleMessage(event) {
+    if (!frameRef.value || event.source !== frameRef.value.contentWindow) return;
+    const { type, text, toast } = event.data ?? {};
+    if (type === "copy" && typeof text === "string") {
+        invoke("write_to_clipboard", { text }).catch((e) => {
+            console.error("Failed to copy the text:", e);
+        });
+    } else if (type === "toast") {
+        showToast(typeof toast === "string" ? toast : toast?.message, { bottom: "40px" });
+    } else if (type === "edit") {
         startEdit();
-    };
-    doc.addEventListener("dblclick", frameDblHandler);
-}
-
-function handleFrameLoad() {
-    attachFrameDblclick();
-}
-
-function handlePostMessage(event) {
-    if (!event?.data) return;
-    
-    // Handle specific message types
-    if (event.data.type === "copy") {
-        if (event.data.text) {
-             // Use the Tauri clipboard API via backend or navigator if available
-             // Since we are in Tauri, navigator.clipboard should work for text
-             navigator.clipboard.writeText(event.data.text).catch(err => {
-                 console.error("Failed to copy text:", err);
-                 // Fallback to backend invoke if needed, but usually navigator works
-             });
-        }
-        return;
+    } else if (type === "close") {
+        invoke("hide_app");
     }
-
-    if (event.data.type === "toast") {
-        if (event.data.toast) {
-            const t = event.data.toast;
-            const message = typeof t === "string" ? t : t.message;
-            const timeout = typeof t === "object" ? t.timeout : 3000;
-            showToast(message, { timeout, bottom: "40px" });
-        }
-        return;
-    }
-
-    if (event.data.type !== "preview-dblclick") return;
-    if (event.data.id && currentItemId.value && event.data.id !== currentItemId.value) return;
-    startEdit();
 }
 
-onMounted(() => {
-    messageHandler = handlePostMessage;
-    window.addEventListener("message", messageHandler);
-});
+onMounted(() => window.addEventListener("message", handleMessage));
 
 onUnmounted(() => {
-    resetLoader(); // Use resetLoader from composable instead
-    
-    if (messageHandler) {
-        window.removeEventListener("message", messageHandler);
-        messageHandler = null;
-    }
-    
-    frameDblHandler = null;
+    window.removeEventListener("message", handleMessage);
+    cancel();
 });
 
-defineExpose({
-    resetState
-});
+defineExpose({ cancelEdit });
 </script>
 
 <template>
     <div class="preview-pane">
-        <div v-if="isLoading" class="loading-state">
-            <div class="frame-shell">
-                <pre v-if="loadingText" class="plain-text-preview">{{ loadingText }}</pre>
-                <div v-else class="loading-placeholder">
-                    <div class="spinner"></div>
-                    <span>Loading preview...</span>
-                </div>
+        <div v-if="isEditing" class="frame-shell">
+            <div v-if="saveError" class="edit-error">{{ saveError }}</div>
+            <textarea
+                ref="editTextareaRef"
+                v-model="editedText"
+                class="edit-textarea"
+                :disabled="isSaving"
+                @keydown.escape.stop="cancelEdit"
+                @keydown.meta.enter.stop.prevent="saveEdit"
+            ></textarea>
+            <div class="edit-actions">
+                <button class="cancel-btn" :disabled="isSaving" @click="cancelEdit">Cancel</button>
+                <button class="save-btn" :disabled="isSaving" @click="saveEdit">
+                    {{ isSaving ? "Saving..." : "Save" }}
+                </button>
             </div>
         </div>
-        <div v-else-if="error && !isEditing" class="error-state">
-            {{ error }}
+        <div v-else-if="loadError" class="error-state">{{ loadError }}</div>
+        <div v-else-if="isSlow" class="loading-state">
+            <pre v-if="loadingText" class="plain-text-preview">{{ loadingText }}</pre>
+            <div v-else class="loading-placeholder">
+                <div class="spinner"></div>
+                <span>Loading preview...</span>
+            </div>
         </div>
-        <template v-else-if="isEditing">
-            <div class="frame-shell">
-                <div v-if="error" class="edit-error">{{ error }}</div>
-                <textarea 
-                    ref="editTextareaRef"
-                    v-model="editedText" 
-                    class="edit-textarea"
-                    @keydown.escape.stop="cancelEdit"
-                    :disabled="isSaving"
-                ></textarea>
-                <div class="edit-actions">
-                    <button @click="cancelEdit" class="cancel-btn" :disabled="isSaving">Cancel</button>
-                    <button @click="saveEdit" class="save-btn" :disabled="isSaving">
-                        {{ isSaving ? 'Saving...' : 'Save' }}
-                    </button>
-                </div>
-            </div>
-        </template>
-        <template v-else-if="previewContent">
-            <div class="frame-shell" @dblclick.stop="startEdit">
-                <template v-if="isAltPressed && plainTextContent">
-                    <pre class="plain-text-preview">{{ plainTextContent }}</pre>
-                </template>
-                <template v-else>
-                    <iframe 
-                        class="content-frame"
-                        ref="frameRef"
-                        :srcdoc="previewContent"
-                        sandbox="allow-same-origin allow-scripts"
-                        @load="handleFrameLoad"
-                    ></iframe>
-                </template>
-            </div>
-        </template>
-        <template v-else-if="isInline && !props.itemId">
-            <div class="frame-shell placeholder-shell">
-                <div class="placeholder-content">
-                    <svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 256 256"><path fill="currentColor" d="M213.66,82.34l-56-56A8,8,0,0,0,152,24H56A16,16,0,0,0,40,40V216a16,16,0,0,0,16,16H200a16,16,0,0,0,16-16V88A8,8,0,0,0,213.66,82.34ZM160,51.31,188.69,80H160ZM200,216H56V40h88V88a8,8,0,0,0,8,8h48V216Z"/></svg>
-                    <span>Select an item to preview</span>
-                </div>
-            </div>
-        </template>
-        <PreviewFooter 
+        <div v-else-if="preview" class="frame-shell">
+            <pre v-if="showsPlainText" class="plain-text-preview">{{ preview.text }}</pre>
+            <!-- Copied HTML must not get access to the app, so no allow-same-origin. -->
+            <iframe
+                v-show="!showsPlainText"
+                ref="frameRef"
+                class="content-frame"
+                :srcdoc="preview.html"
+                sandbox="allow-scripts"
+            ></iframe>
+        </div>
+        <div v-else-if="isInline" class="frame-shell placeholder-shell">
+            <div class="placeholder-content">Select an item to preview</div>
+        </div>
+        <PreviewFooter
             v-if="!isEditing"
-            :keyboard-state="keyboardState" 
-            :is-editable="isEditable && !!previewContent"
+            :keyboard-state="keyboardState"
+            :is-editable="canEdit"
             :is-inline="isInline"
         />
     </div>
@@ -361,8 +221,7 @@ defineExpose({
 }
 
 .loading-state,
-.error-state,
-.empty-state {
+.error-state {
     flex: 1;
     display: flex;
     flex-direction: column;
@@ -386,21 +245,6 @@ defineExpose({
     align-items: center;
     justify-content: center;
     gap: 10px;
-}
-
-.loading-text-preview {
-    flex: 1;
-    margin: 0;
-    padding: 8px;
-    font-family: ui-monospace, monospace;
-    font-size: 0.8em;
-    line-height: 1.4;
-    white-space: pre-wrap;
-    word-break: break-word;
-    overflow-y: auto;
-    background: var(--bg-input, #ffffff);
-    color: var(--text-primary, #111827);
-    border-radius: 4px;
 }
 
 .plain-text-preview {
@@ -511,9 +355,5 @@ defineExpose({
     color: var(--text-secondary, #6b7280);
     font-size: 12px;
     opacity: 0.6;
-}
-
-.placeholder-content svg {
-    opacity: 0.5;
 }
 </style>

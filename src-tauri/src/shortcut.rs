@@ -1,38 +1,122 @@
-use tauri::{AppHandle, Runtime, Window};
-use tauri_plugin_global_shortcut::GlobalShortcutExt;
-use tauri_plugin_global_shortcut::Shortcut;
-use tauri::Manager;
-use tauri_plugin_global_shortcut::ShortcutState;
+//! The global shortcut. The first press shows the window, further presses step
+//! through the items, and letting go of the modifier keys pastes the selection.
 
-pub fn set_window_shortcut<R: Runtime>(app_handle: &AppHandle<R>, shortcut_str: String) -> Result<(), String> {
-    // Parse shortcut string to Shortcut object
-    let shortcut = shortcut_str
-        .parse::<Shortcut>()
-        .map_err(|_| format!("Invalid shortcut format: {}", shortcut_str))?;
+use crate::{settings, visibility};
+use objc2_core_graphics::{CGEventFlags, CGEventSource, CGEventSourceStateID};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tauri::{AppHandle, Emitter, Manager};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
-    // Unregister any existing shortcut if needed (optional, not handled here)
+const RELEASE_INTERVAL: Duration = Duration::from_millis(10);
 
-    // Get main window handle
-    let window = app_handle
-        .get_webview_window("main")
-        .ok_or("Main window not found".to_string())?;
+#[derive(Default)]
+pub struct ShortcutKeys {
+    are_held: AtomicBool,
+}
 
-    // Register the new shortcut with a handler to toggle window visibility
-    app_handle
-        .global_shortcut()
-        .register(shortcut)
-        .map_err(|e| format!("Failed to register shortcut: {}", e))?;
+/// Whether the modifier keys are still down since the last press.
+pub fn is_held(app: &AppHandle) -> bool {
+    app.state::<ShortcutKeys>().are_held.load(Ordering::Relaxed)
+}
 
-    let _ = app_handle.global_shortcut().on_shortcut(shortcut, move |_app, _shortcut, event| {
-        if let ShortcutState::Pressed = event.state() {
-            if window.is_visible().unwrap_or(false) {
-                let _ = window.hide();
-            } else {
-                let _ = window.show();
-                let _ = window.set_focus();
+pub fn plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
+    tauri_plugin_global_shortcut::Builder::new()
+        .with_handler(|app, shortcut, event| {
+            if event.state() == ShortcutState::Pressed {
+                on_pressed(app, shortcut.mods);
             }
+        })
+        .build()
+}
+
+fn on_pressed(app: &AppHandle, modifiers: Modifiers) {
+    let result = if visibility::visible_main(app).is_some() {
+        app.emit("shortcut-pressed", ()).map_err(|e| e.to_string())
+    } else {
+        visibility::show(app)
+    };
+    if let Err(e) = result {
+        eprintln!("Failed to handle the shortcut: {e}");
+        return;
+    }
+    watch_release(app, event_flags(modifiers));
+}
+
+/// The window may not have the keyboard focus yet when the keys are released,
+/// so key events in the webview would miss a quick press. This only runs for
+/// as long as the keys are held.
+fn watch_release(app: &AppHandle, required: CGEventFlags) {
+    let keys = app.state::<ShortcutKeys>();
+    if required.is_empty() || keys.are_held.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        while CGEventSource::flags_state(CGEventSourceStateID::HIDSystemState).contains(required) {
+            tokio::time::sleep(RELEASE_INTERVAL).await;
+        }
+        app.state::<ShortcutKeys>()
+            .are_held
+            .store(false, Ordering::Relaxed);
+        if let Err(e) = app.emit("shortcut-released", ()) {
+            eprintln!("Failed to report the released shortcut: {e}");
         }
     });
+}
 
-    Ok(())
+fn event_flags(modifiers: Modifiers) -> CGEventFlags {
+    [
+        (Modifiers::CONTROL, CGEventFlags::MaskControl),
+        (Modifiers::ALT, CGEventFlags::MaskAlternate),
+        (Modifiers::SHIFT, CGEventFlags::MaskShift),
+        (Modifiers::SUPER, CGEventFlags::MaskCommand),
+    ]
+    .into_iter()
+    .filter(|(modifier, _)| modifiers.contains(*modifier))
+    .fold(CGEventFlags::empty(), |flags, (_, flag)| flags | flag)
+}
+
+fn parse(shortcut: &str) -> Result<Shortcut, String> {
+    // The settings store the names that browsers use.
+    shortcut
+        .replace("Meta", "Super")
+        .parse()
+        .map_err(|e| format!("Invalid shortcut {shortcut}: {e}"))
+}
+
+/// Register the configured shortcut.
+pub fn register(app: &AppHandle) -> Result<(), String> {
+    let configured = settings::load(app)?.shortcut;
+    let shortcut = parse(&configured)?;
+    let shortcuts = app.global_shortcut();
+    if shortcuts.is_registered(shortcut) {
+        return Ok(());
+    }
+    shortcuts
+        .register(shortcut)
+        .map_err(|e| format!("Failed to register {configured}: {e}"))
+}
+
+/// Pause the shortcut while a new one is recorded, so it can be pressed.
+#[tauri::command]
+pub fn set_shortcut_active(app: AppHandle, active: bool) -> Result<(), String> {
+    if active {
+        return register(&app);
+    }
+    app.global_shortcut()
+        .unregister_all()
+        .map_err(|e| format!("Failed to pause the shortcut: {e}"))
+}
+
+/// Switch to another shortcut. Keeps the current one if that is not possible.
+#[tauri::command]
+pub fn set_shortcut(app: AppHandle, shortcut: String) -> Result<(), String> {
+    let parsed = parse(&shortcut)?;
+    set_shortcut_active(app.clone(), false)?;
+    if let Err(e) = app.global_shortcut().register(parsed) {
+        register(&app)?;
+        return Err(format!("{shortcut} is not available: {e}"));
+    }
+    settings::save(&app, "shortcut", shortcut)
 }

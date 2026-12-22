@@ -6,16 +6,10 @@ export default defineConfig({
   base: '/dashboard/',
   server: {
     port: 5173,
-    proxy: {
-      '/items': 'http://127.0.0.1:3016',
-      '/item': 'http://127.0.0.1:3016',
-      '/search': 'http://127.0.0.1:3016',
-      '/stats': 'http://127.0.0.1:3016',
-      '/mtime': 'http://127.0.0.1:3016',
-      '/dir': 'http://127.0.0.1:3016',
-      '/copy': 'http://127.0.0.1:3016',
-      '/save': 'http://127.0.0.1:3016',
-    }
+    proxy: Object.fromEntries(
+      ['/changes', '/dir', '/export', '/import', '/item', '/search', '/stats']
+        .map(path => [path, 'http://127.0.0.1:3016'])
+    )
   },
   build: {
     rollupOptions: {

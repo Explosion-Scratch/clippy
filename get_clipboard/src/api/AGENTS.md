@@ -13,82 +13,34 @@ You are a Rust web API specialist working on get_clipboard's HTTP API.
 | File | Purpose |
 |------|---------|
 | `mod.rs` | Router, handlers, types |
+| `guard.rs` | Rejects requests from websites |
+| `changes.rs` | `/changes` long poll, watches `index.log` |
 
 ## Commands
 
 ```bash
-cargo run -p get_clipboard -- serve       # Start API on port 3016
+cargo run -p get_clipboard -- api         # Start API on port 3016
 curl http://localhost:3016/items          # List items
-curl http://localhost:3016/docs           # API documentation
+curl http://localhost:3016/               # API documentation
 ```
 
 ## Code Style
 
-### Router Setup
+Handlers run blocking work through `run`, which passes a `CancelFlag`. It is set when the client disconnects. Check it in every loop over items.
+
 ```rust
-pub fn router() -> Router {
-    Router::new()
-        .route("/items", get(get_items))
-        .route("/items/:id", get(get_item).delete(delete_item))
-        .route("/items/:id/copy", post(copy_item))
-        .route("/docs", get(get_docs))
-        .route("/dashboard/*path", get(serve_dashboard))
-}
-```
-
-### Handler Pattern
-```rust
-// ✅ Good - proper error handling, query params
-async fn get_items(
-    Query(params): Query<ItemsQuery>,
-) -> Result<Json<Vec<Item>>, ApiError> {
-    let index = load_fresh_index()?;
-    let items = load_history_items(&index, &params.into())?;
-    Ok(Json(items))
-}
-
-// ❌ Bad - unwrap, no error type
-async fn get_items() -> Json<Vec<Item>> {
-    let items = load_history_items().unwrap();
-    Json(items)
-}
-```
-
-### Error Type
-```rust
-enum ApiError {
-    NotFound(String),
-    BadRequest(String),
-    Internal(anyhow::Error),
-}
-
-impl IntoResponse for ApiError {
-    fn into_response(self) -> Response {
-        let (status, message) = match self {
-            Self::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
-            Self::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg),
-            Self::Internal(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
-        };
-        (status, Json(json!({ "error": message }))).into_response()
-    }
+async fn get_stats() -> Result<Json<Stats>, ApiError> {
+    run(|_| Ok(Json(stats::compute(&*index::ordered_records()?, now())))).await
 }
 ```
 
 ## API Endpoints
 
-| Method | Path | Purpose |
-|--------|------|---------|
-| GET | `/items` | List items with query params |
-| GET | `/items/:id` | Get single item |
-| DELETE | `/items/:id` | Delete item |
-| POST | `/items/:id/copy` | Copy item to clipboard |
-| GET | `/items/:id/preview` | Get preview HTML |
-| GET | `/docs` | API documentation |
-| GET | `/dashboard/*` | Serve dashboard UI |
+[API.md](../../API.md) documents every endpoint and is served at `/`. Update it with every change.
 
 ## Conventions
 
-- **Port 3016**: Hardcoded, must match Tauri's expectations
+- **Port 3016**: The default, must match Tauri's expectations
 - **JSON Responses**: All responses use `camelCase` keys
 - **Error Format**: `{ "error": "message" }` for all errors
 - **Dashboard**: Embedded static files via `include_dir!`

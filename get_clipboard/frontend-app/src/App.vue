@@ -49,12 +49,8 @@
           :loading-more="loadingMore"
           :loading="loading"
           @select="selectItem"
-          @copy-index="copyToClipboard"
           @scroll="handleScroll"
-          @delete-selected="deleteSelected"
-          @clear-selection="clearSelection"
-          @toast="(payload) => typeof payload === 'object' ? showToast(payload.title, payload.message, payload.type) : showToast(payload)"
-          @toggle-select="toggleSelect"
+          @toast="({ title, message, type }) => showToast(title, message, type)"
           @multi-select="multiSelect"
         />
         
@@ -64,14 +60,11 @@
             isMobile ? (selectedItem ? 'translate-x-0' : 'translate-x-full') : 'translate-x-0'
           ]"
           :item="selectedItem"
-          :full-data="fullItemData"
-          :loading="loadingDetails"
-          :active-format-index="activeFormatIndex"
           :show-back-button="isMobile"
-          @format-change="activeFormatIndex = $event"
           @copy="copyItem"
           @delete="deleteItem"
-          @toast="(payload) => typeof payload === 'object' ? showToast(payload.title, payload.message, payload.type) : showToast(payload)"
+          @edited="showEditedItem"
+          @toast="({ title, message, type }) => showToast(title, message, type)"
           @back="handleBackToList"
         />
       </div>
@@ -102,7 +95,7 @@
 </template>
 
 <script setup>
-import { onMounted, onUnmounted, watch, computed, ref } from 'vue'
+import { onMounted, onUnmounted, watch, ref } from 'vue'
 import Sidebar from './components/Sidebar.vue'
 import TopBar from './components/TopBar.vue'
 import ItemList from './components/ItemList.vue'
@@ -112,16 +105,13 @@ import ImportModal from './components/ImportModal.vue'
 import SettingsModal from './components/SettingsModal.vue'
 import ToastContainer from './components/ToastContainer.vue'
 import { useClipboard } from './composables/useClipboard'
-import { PhList } from '@phosphor-icons/vue'
 
 const {
   items,
   stats,
   selectedItem,
-  fullItemData,
   loading,
   loadingMore,
-  loadingDetails,
   searchQuery,
   isSearching,
   currentFilter,
@@ -130,13 +120,11 @@ const {
   sortDirection,
   connected,
   dataDir,
-  activeFormatIndex,
   selectedIds,
   showStatsModal,
   showImportModal,
   showSettingsModal,
   toasts,
-  topBar,
   selectItem,
   copyItem,
   deleteItem,
@@ -147,21 +135,23 @@ const {
   toggleType,
   setSortBy,
   refreshAll,
-  copyToClipboard,
   loadItemById,
   handleImport,
   updateDataDir,
   handleAction,
+  showEditedItem,
   showToast,
-  toggleSelect,
   multiSelect,
+  start,
 } = useClipboard()
+
+const topBar = ref(null)
 
 // Responsive state
 const showMobileSidebar = ref(false)
 const isMobile = ref(window.innerWidth < 768)
 
-// State Management
+// The URL reflects what is shown, so it survives a reload
 const updateUrl = () => {
   const params = new URLSearchParams()
   
@@ -179,7 +169,7 @@ const updateUrl = () => {
   window.history.replaceState({}, '', newUrl)
 }
 
-const restoreState = async () => {
+const restoreState = () => {
   const params = new URLSearchParams(window.location.search)
   
   if (params.has('q')) searchQuery.value = params.get('q')
@@ -197,11 +187,7 @@ const restoreState = async () => {
   if (modal === 'settings') showSettingsModal.value = true
   
   const itemId = params.get('item')
-  if (itemId) {
-    // We need to wait for items to load or load specific item
-    // For now, let's try to load it specifically if not in list
-    await loadItemById(itemId)
-  }
+  if (itemId) loadItemById(itemId)
 }
 
 // Watchers for state sync
@@ -223,57 +209,54 @@ const handleBackToList = () => {
   selectItem(null)
 }
 
-onMounted(async () => {
+onMounted(() => {
   window.addEventListener('keydown', handleKeydown)
   window.addEventListener('resize', handleResize)
-  window.addEventListener('popstate', restoreState)
-  
-  await restoreState()
+  restoreState()
+  start()
 })
 
 onUnmounted(() => {
   window.removeEventListener('keydown', handleKeydown)
   window.removeEventListener('resize', handleResize)
-  window.removeEventListener('popstate', restoreState)
 })
 
+const closeModals = () => {
+  const wasOpen = showStatsModal.value || showImportModal.value || showSettingsModal.value
+  showStatsModal.value = false
+  showImportModal.value = false
+  showSettingsModal.value = false
+  return wasOpen
+}
+
+const moveSelection = (step) => {
+  const index = items.value.findIndex(item => item.id === selectedItem.value?.id)
+  const next = items.value[index === -1 ? 0 : index + step]
+  if (next) selectItem(next)
+}
+
 const handleKeydown = (e) => {
-  if (e.key === '/' && document.activeElement.tagName !== 'INPUT') {
+  if (e.key === 'Escape') {
+    if (!closeModals()) clearSelection()
+    return
+  }
+  // The arrow keys also work in the search field, but not while editing.
+  const isModalOpen = showStatsModal.value || showImportModal.value || showSettingsModal.value
+  if (isModalOpen || e.target.tagName === 'TEXTAREA' || e.isComposing) return
+  if (e.key === '/' && e.target.tagName !== 'INPUT') {
     e.preventDefault()
     topBar.value?.focusSearch()
-  }
-  if (e.key === 'Escape') {
-    showStatsModal.value = false
-    showImportModal.value = false
-    showSettingsModal.value = false
-    clearSelection()
-  }
-  if (e.key === 'ArrowDown') {
+  } else if (e.key === 'ArrowDown') {
     e.preventDefault()
-    if (!selectedItem.value && items.value.length > 0) {
-      selectItem(items.value[0])
-    } else if (selectedItem.value) {
-      const idx = items.value.findIndex(i => i.id === selectedItem.value.id)
-      if (idx < items.value.length - 1) {
-        selectItem(items.value[idx + 1])
-      }
-    }
-  }
-  if (e.key === 'ArrowUp') {
+    moveSelection(1)
+  } else if (e.key === 'ArrowUp') {
     e.preventDefault()
-    if (selectedItem.value) {
-      const idx = items.value.findIndex(i => i.id === selectedItem.value.id)
-      if (idx > 0) {
-        selectItem(items.value[idx - 1])
-      }
-    }
+    moveSelection(-1)
   }
 }
 </script>
 
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap');
-
 * {
   box-sizing: border-box;
   margin: 0;
@@ -281,7 +264,7 @@ const handleKeydown = (e) => {
 }
 
 body {
-  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  font-family: system-ui, sans-serif;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }

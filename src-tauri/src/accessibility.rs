@@ -1,62 +1,72 @@
+//! Accessibility access is needed to paste into other apps.
+
+use objc2_foundation::{NSDictionary, NSNumber, NSString};
 use tauri::AppHandle;
-use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
-use tauri_plugin_macos_permissions;
-/// Check if the app has accessibility permissions on macOS
-#[cfg(target_os = "macos")]
-pub async fn check_accessibility_permissions() -> bool {
-    tauri_plugin_macos_permissions::check_accessibility_permission().await
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+use tauri_plugin_opener::OpenerExt;
+
+const SETTINGS_URL: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+
+#[link(name = "ApplicationServices", kind = "framework")]
+extern "C" {
+    fn AXIsProcessTrusted() -> bool;
+    /// The options are a `CFDictionary`, which is the same as an `NSDictionary`.
+    fn AXIsProcessTrustedWithOptions(options: *const NSDictionary<NSString, NSNumber>) -> bool;
 }
 
-/// Request accessibility permissions on macOS
-#[cfg(target_os = "macos")]
-pub async fn request_accessibility_permissions() -> Result<(), String> {
-    tauri_plugin_macos_permissions::request_accessibility_permission().await;
-    Ok(())
+pub fn is_allowed() -> bool {
+    // SAFETY: takes no arguments and only reads the state of this process.
+    unsafe { AXIsProcessTrusted() }
 }
 
-/// Ensure accessibility permissions are available, requesting if needed
-pub async fn ensure_accessibility_permissions() -> Result<bool, String> {
-    if check_accessibility_permissions().await {
-        println!("App already has accessibility permissions");
-        Ok(true)
-    } else {
-        println!("Requesting accessibility permissions...");
-        match request_accessibility_permissions().await {
-            Ok(()) => {
-                println!("Accessibility permissions request sent successfully");
-                Ok(false) // User still needs to grant permissions
-            }
-            Err(e) => {
-                eprintln!("Failed to request accessibility permissions: {}", e);
-                Err(e)
-            }
-        }
+/// Explain why access is needed. macOS drops an earlier permission when an
+/// update has a different signature, so the message covers that case, too.
+pub fn request_if_needed(app: &AppHandle) {
+    if is_allowed() {
+        return;
     }
-}
-
-/// Tauri command to check accessibility permissions
-#[tauri::command]
-pub async fn check_permissions() -> bool {
-    check_accessibility_permissions().await
-}
-
-/// Show permissions alert to the user using native dialog
-#[cfg(target_os = "macos")]
-pub async fn show_permissions_alert(app_handle: AppHandle) -> Result<(), String> {
-    app_handle
-        .dialog()
-        .message("Accessibility permissions are required for this app to function properly.\n\nPlease grant accessibility permissions in System Settings > Privacy & Security > Accessibility.")
+    let handle = app.clone();
+    app.dialog()
+        .message(
+            "Clippy needs accessibility access to paste into other apps.\n\n\
+             Turn on Clippy in the list that opens. If it is already on, \
+             remove it from the list and add it again.",
+        )
         .kind(MessageDialogKind::Info)
-        .title("Accessibility Permissions Required")
-        .blocking_show();
-    Ok(())
+        .title("Allow Clippy to paste")
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "Open System Settings".into(),
+            "Not Now".into(),
+        ))
+        .show(move |confirmed| {
+            if confirmed {
+                if let Err(e) = open_accessibility_settings(handle) {
+                    eprintln!("{e}");
+                }
+            }
+        });
 }
 
-/// Tauri command to request accessibility permissions
 #[tauri::command]
-pub async fn request_permissions() -> Result<String, String> {
-    match request_accessibility_permissions().await {
-        Ok(()) => Ok("System Settings opened to Accessibility pane".to_string()),
-        Err(e) => Err(format!("Failed to open System Settings: {}", e)),
-    }
+pub fn is_accessibility_allowed() -> Result<bool, String> {
+    Ok(is_allowed())
+}
+
+#[tauri::command]
+pub fn open_accessibility_settings(app: AppHandle) -> Result<(), String> {
+    add_to_list();
+    app.opener()
+        .open_url(SETTINGS_URL, None::<&str>)
+        .map_err(|e| format!("Failed to open System Settings: {e}"))
+}
+
+/// Apps only appear in the list in System Settings once they asked for access.
+fn add_to_list() {
+    let options = NSDictionary::from_slices(
+        &[&*NSString::from_str("AXTrustedCheckOptionPrompt")],
+        &[&*NSNumber::new_bool(true)],
+    );
+    // SAFETY: `options` is a valid dictionary that outlives the call.
+    unsafe { AXIsProcessTrustedWithOptions(&*options) };
 }

@@ -12,19 +12,20 @@ You are a Rust/Tauri specialist working on Clippy's native macOS backend.
 
 | Module | Purpose |
 |--------|---------|
-| `lib.rs` | Main entry, Tauri commands, plugin setup |
-| `sidecar.rs` | Spawns and manages `get_clipboard` process |
-| `visibility.rs` | macOS-specific window show/hide logic |
-| `paste.rs` | Simulates Cmd+V via CoreGraphics |
-| `settings.rs` | Settings persistence and management |
-| `shortcut.rs` | Global hotkey registration |
-| `accessibility.rs` | macOS accessibility permission checks |
-| `api.rs` | Sidecar API endpoint helpers |
-| `clipboard.rs` | Clipboard utilities |
-| `polling.rs` | Clipboard change polling |
-| `preview.rs` | Preview window content management |
-| `tray.rs` | System tray menu and icon |
-| `windows.rs` | Window creation and management |
+| `lib.rs` | Plugin setup, command registration, startup |
+| `api.rs` | HTTP client for the sidecar; drops superseded requests |
+| `history.rs` | Commands for items, previews, stats, export and import |
+| `changes.rs` | Waits on `/changes` and emits `clipboard-changed` |
+| `sidecar.rs` | Runs the API process and installs the watcher service |
+| `visibility.rs` | Shows and hides the main window |
+| `windows.rs` | Vibrancy, dialogs, window events |
+| `preview.rs` | Position and state of the preview window |
+| `shortcut.rs` | Global shortcut and its modifier keys |
+| `settings.rs` | Settings store, Open at Login |
+| `tray.rs` | Menu bar menu |
+| `paste.rs` | Simulates ⌘V through CoreGraphics |
+| `accessibility.rs` | Accessibility permission |
+| `clipboard.rs` | Writes text to the clipboard |
 
 ## Commands
 
@@ -41,63 +42,13 @@ cargo test                     # Run tests
 
 ### Tauri Commands
 ```rust
-// ✅ Good - Result return, proper error conversion
 #[tauri::command]
-async fn get_items(app: tauri::AppHandle) -> Result<Vec<Item>, String> {
-    let response = reqwest::get(format!("{}/items", api::base_url()))
-        .await
-        .map_err(|e| format!("API request failed: {e}"))?;
-
-    response.json().await.map_err(|e| format!("Parse failed: {e}"))
-}
-
-// ❌ Bad - unwrap, blocking
-#[tauri::command]
-fn get_items() -> Vec<Item> {
-    reqwest::blocking::get("http://localhost:3016/items")
-        .unwrap()
-        .json()
-        .unwrap()
-}
+pub async fn get_stats() -> Result<Value, String>
 ```
 
-### Window Management
-```rust
-// Pattern for creating windows
-fn open_settings_window(app: &tauri::AppHandle) -> Result<(), Box<dyn Error>> {
-    if let Some(window) = app.get_webview_window("settings") {
-        window.show()?;
-        window.set_focus()?;
-        return Ok(());
-    }
-
-    let window = tauri::WebviewWindowBuilder::new(
-        app,
-        "settings",
-        tauri::WebviewUrl::App("/#/settings".into()),
-    )
-    .title("Settings")
-    .inner_size(600.0, 500.0)
-    .build()?;
-
-    Ok(())
-}
-```
-
-### State Pattern
-```rust
-// Shared state with Arc<Mutex<T>>
-type TrayClipboardItems = Arc<Mutex<Vec<(String, String)>>>;
-
-#[tauri::command]
-async fn update_tray(
-    items: tauri::State<'_, TrayClipboardItems>,
-) -> Result<(), String> {
-    let mut guard = items.lock().map_err(|e| e.to_string())?;
-    // Update items...
-    Ok(())
-}
-```
+- Call the sidecar only through `api.rs`. Never use blocking HTTP.
+- Requests that a newer one replaces (lists, previews) go through `LatestRequests`, which aborts the older one. The sidecar stops working on it when the connection closes.
+- Windows are declared in `tauri.conf.json`. `settings` and `welcome` are created when they are opened.
 
 ## Conventions
 
@@ -105,9 +56,10 @@ async fn update_tray(
 - **Window Types**:
   - `main`: Search UI, Accessory activation policy
   - `preview`: Non-focusable hover window with HudWindow vibrancy
-  - `settings`/`welcome`: Standard windows with Regular policy
+  - `settings`/`welcome`: Standard windows
 - **Sidecar API**: Always use HTTP API (port 3016), never access files directly
-- **Vibrancy**: Apply `NSVisualEffectMaterial::HudWindow` on main thread after window visible
+- **Vibrancy**: Applied once per window, on the main thread
+- **Hiding**: The main window hides when it loses focus or the pointer leaves it, except while editing or holding the shortcut
 
 ## Boundaries
 
@@ -125,5 +77,5 @@ async fn update_tray(
 - 🚫 **Never do:**
   - Use `.unwrap()` or `.expect()` in production code
   - Block the main thread
-  - Access `~/Library/.../data/` directly (use sidecar API)
+  - Access the data directory directly (use sidecar API)
   - Make preview window focusable during normal browsing

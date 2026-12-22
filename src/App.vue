@@ -1,46 +1,23 @@
 <script setup>
 import { onMounted } from "vue";
-import { getCurrentWindow } from "@tauri-apps/api/window";
 import { invoke } from "@tauri-apps/api/core";
-
-function hexToRgba(hex, alpha) {
-    const r = parseInt(hex.slice(1, 3), 16);
-    const g = parseInt(hex.slice(3, 5), 16);
-    const b = parseInt(hex.slice(5, 7), 16);
-    return `rgba(${r}, ${g}, ${b}, ${alpha})`;
-}
-
-function applyAccentColor(hex) {
-    document.documentElement.style.setProperty('--accent', hex);
-    document.documentElement.style.setProperty('--accent-transparent', hexToRgba(hex, 0.25));
-}
+import { useTauriEvent } from "./composables";
+import { applyAccentColor } from "./utils/accent";
 
 async function loadAccentColor() {
     try {
-        const settings = await invoke('get_settings');
-        if (settings.accent_color) {
-            applyAccentColor(settings.accent_color);
-        }
-    } catch (error) {
-        console.error('Failed to load accent color:', error);
+        applyAccentColor((await invoke("get_settings")).accent_color);
+    } catch (e) {
+        console.error("Failed to load the accent color:", e);
     }
 }
 
-onMounted(() => {
-    loadAccentColor();
-    
-    document.addEventListener("keyup", async (e) => {
-        if (e.key === "Escape") {
-            await invoke("hide_app");
-        }
-    });
-});
+onMounted(loadAccentColor);
+useTauriEvent("settings-changed", loadAccentColor);
 </script>
 
 <template>
-    <div id="app">
-        <router-view />
-    </div>
+    <router-view />
 </template>
 
 <style lang="less">
@@ -84,7 +61,7 @@ onMounted(() => {
         --text-secondary: #cccccc;
         --text-tertiary: #999999;
         --border-color: #404040;
-        --border-light: #ffffff3;
+        --border-light: #fff3;
         --accent: #20b2aa;
         --accent-text: white;
         --accent-transparent: rgba(32, 178, 170, 0.3);

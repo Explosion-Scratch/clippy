@@ -87,11 +87,7 @@
       </div>
 
       <div class="flex-1 bg-gray-50 p-6 min-h-0 flex flex-col">
-        <div v-if="loading" class="flex items-center justify-center h-full">
-          <div class="spinner w-8 h-8" />
-        </div>
-        
-        <div v-else-if="item" class="flex-1 bg-white rounded-xl border border-gray-200 shadow-sm overflow-hidden flex flex-col max-w-4xl mx-auto w-full relative group">
+        <div class="flex-1 bg-white rounded-xl border border-gray-200 shadow-sm overflow-hidden flex flex-col max-w-4xl mx-auto w-full relative group">
 
           <div v-if="isEditing" class="flex-1 flex flex-col p-4">
             <textarea 
@@ -99,13 +95,13 @@
               class="flex-1 w-full p-3 border border-gray-200 rounded-lg font-mono text-sm resize-none focus:outline-none focus:ring-2 focus:ring-blue-500"
             ></textarea>
             <div class="flex justify-end gap-2 mt-4">
-              <button @click="cancelEdit" class="px-4 py-2 text-sm bg-gray-100 rounded-lg hover:bg-gray-200">Cancel</button>
-              <button @click="saveEdit" class="px-4 py-2 text-sm bg-blue-500 text-white rounded-lg hover:bg-blue-600">Save</button>
+              <button @click="isEditing = false" class="px-4 py-2 text-sm bg-gray-100 rounded-lg hover:bg-gray-200">Cancel</button>
+              <button @click="saveEdit" :disabled="isSaving" class="px-4 py-2 text-sm bg-blue-500 text-white rounded-lg hover:bg-blue-600">Save</button>
             </div>
           </div>
 
           <template v-else>
-            <div class="flex-1 relative bg-white" @dblclick="handlePreviewDblClick">
+            <div class="flex-1 relative bg-white">
                <div v-if="previewLoading" class="absolute inset-0 flex items-center justify-center bg-white z-10">
                 <div class="spinner w-8 h-8" />
               </div>
@@ -114,13 +110,14 @@
                 <p>Error loading preview: {{ error }}</p>
               </div>
 
+              <!-- Copied HTML must not get access to the API, so no allow-same-origin. -->
               <iframe 
                 v-if="previewData && activeTab && previewData.data[activeTab]"
-                :key="activeTab"
-                :srcdoc="getEnhancedHtml(previewData.data[activeTab].html)"
+                :key="`${item.id}-${activeTab}`"
+                :srcdoc="previewData.data[activeTab].html"
                 ref="previewFrame"
                 class="w-full h-full border-none bg-white block" 
-                sandbox="allow-same-origin allow-scripts"
+                sandbox="allow-scripts"
               ></iframe>
             </div>
 
@@ -146,195 +143,129 @@
 </template>
 
 <script setup>
-import { ref, watch, onMounted, computed } from 'vue'
+import { ref, watch, onMounted, onUnmounted, computed } from 'vue'
 import { PhMouseSimple, PhTextT, PhImage as PhImageIcon, PhFile as PhFileIcon, PhCube, PhCopy, PhTrash, PhArrowLeft, PhPencil } from '@phosphor-icons/vue'
+import { api, isAbort, itemPath } from '../utils/api'
+import { formatBytes } from '../utils/format'
+
+const EDITABLE_FORMATS = ['text', 'html']
 
 const props = defineProps({
   item: Object,
-  fullData: Object,
-  loading: Boolean,
-  activeFormatIndex: Number,
   showBackButton: Boolean
 })
 
-const emit = defineEmits(['format-change', 'copy', 'delete', 'toast', 'back', 'refresh'])
+const emit = defineEmits(['copy', 'delete', 'edited', 'toast', 'back'])
 
 const previewData = ref(null)
 const previewLoading = ref(false)
 const activeTab = ref('')
 const error = ref(null)
 const isEditing = ref(false)
+const isSaving = ref(false)
 const editedText = ref('')
 const previewFrame = ref(null)
+let previewRequest = null
 
-const isEditable = computed(() => {
-  if (!previewData.value || !activeTab.value) return false
-  const kind = previewData.value.kind
-  return kind !== 'file' && kind !== 'image'
-})
+const isEditable = computed(() =>
+  !!previewData.value && EDITABLE_FORMATS.includes(activeTab.value)
+)
 
+/** Aborting the previous request also stops the work in the API. */
 const fetchPreview = async (id) => {
-  if (!id) return
-  previewLoading.value = true
-  error.value = null
+  previewRequest?.abort()
+  isEditing.value = false
   previewData.value = null
-  
+  activeTab.value = ''
+  error.value = null
+  previewLoading.value = !!id
+  if (!id) return
+
+  const request = new AbortController()
+  previewRequest = request
   try {
-    const res = await fetch(`/item/${id}/preview`)
-    if (!res.ok) throw new Error('Failed to load preview')
-    const data = await res.json()
+    const data = await api(itemPath(id, 'preview'), { signal: request.signal })
     previewData.value = data
-    
-    // Set initial active tab
-    if (data.formatsOrder && data.formatsOrder.length > 0) {
-      activeTab.value = data.formatsOrder[0]
-    }
+    activeTab.value = data.formatsOrder[0] ?? ''
   } catch (err) {
-    console.error('Preview fetch error:', err)
+    if (isAbort(err)) return
+    console.error('Failed to load the preview:', err)
     error.value = err.message
   } finally {
-    previewLoading.value = false
+    if (previewRequest === request) previewLoading.value = false
   }
 }
 
-watch(() => props.item?.id, (newId) => {
-  if (newId) {
-    fetchPreview(newId)
-  } else {
-    previewData.value = null
-    activeTab.value = ''
-  }
-}, { immediate: true })
+watch(() => props.item?.id, fetchPreview, { immediate: true })
 
-const formatBytes = (bytes) => {
-  if (!bytes && bytes !== 0) return ''
-  if (bytes === 0) return '0 B'
-  const k = 1024
-  const sizes = ['B', 'KB', 'MB', 'GB']
-  const i = Math.floor(Math.log(bytes) / Math.log(k))
-  return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i]
-}
-
-const getFormatSize = (fmt) => {
-  if (fmt.metadata?.byteSize) return formatBytes(fmt.metadata.byteSize)
-  if (fmt.metadata?.size) return formatBytes(fmt.metadata.size)
-  if (typeof fmt.data === 'string') return formatBytes(fmt.data.length)
-  return '?'
-}
-
-const copyTextWithToast = (text) => {
-  navigator.clipboard.writeText(text).then(() => {
-    emit('toast', { title: 'Copied', message: 'Content copied to clipboard', type: 'success' })
-  })
-}
-
-const copyImage = async () => {
-  const html = previewData.value?.data?.image?.html
-  if (!html) return
-
-  // Extract base64 from HTML
-  const match = html.match(/src="(data:image\/[^;]+;base64,[^"]+)"/)
-  if (match && match[1]) {
-    try {
-      const res = await fetch(match[1])
-      const blob = await res.blob()
-      await navigator.clipboard.write([
-        new ClipboardItem({
-          [blob.type]: blob
-        })
-      ])
-      emit('toast', { title: 'Copied', message: 'Image copied to clipboard', type: 'success' })
-    } catch (err) {
-      console.error('Failed to copy image:', err)
-      emit('toast', { title: 'Error', message: 'Failed to copy image', type: 'error' })
-    }
+const copyTextWithToast = async (text) => {
+  try {
+    await navigator.clipboard.writeText(text)
+    emit('toast', { title: 'Copied', message: 'Content copied to clipboard' })
+  } catch (err) {
+    emit('toast', { title: 'The content could not be copied', message: err.message, type: 'error' })
   }
 }
 
+/** Copy one format. Images are copied as a whole item. */
 const copyCurrentContent = () => {
-  if (activeTab.value === 'image') {
-    copyImage()
-    return
-  }
-  
   const text = previewData.value?.data?.[activeTab.value]?.text
-  if (text) {
+  if (activeTab.value !== 'image' && text) {
     copyTextWithToast(text)
   } else {
     emit('copy', props.item.id)
   }
 }
 
-const startEdit = () => {
-  const formatData = previewData.value?.data?.[activeTab.value]
-  const text = formatData?.text || ''
-  editedText.value = text
-  isEditing.value = true
-}
-
-const cancelEdit = () => {
-  isEditing.value = false
-  editedText.value = ''
+/** The preview only contains the beginning of long items. */
+const startEdit = async () => {
+  if (!isEditable.value || isEditing.value) return
+  const { id } = props.item
+  const format = activeTab.value
+  try {
+    const { formats } = await api(itemPath(id, 'data'))
+    const content = formats.find(({ pluginId }) => pluginId === format)?.data
+    if (id !== props.item?.id || format !== activeTab.value) return
+    if (typeof content !== 'string') throw new Error('This format can not be edited')
+    editedText.value = content
+    isEditing.value = true
+  } catch (err) {
+    emit('toast', { title: 'The item could not be opened', message: err.message, type: 'error' })
+  }
 }
 
 const saveEdit = async () => {
-  if (!props.item?.id) return
+  isSaving.value = true
   try {
-    const payload = {}
-    payload[activeTab.value] = editedText.value
-    
-    const res = await fetch(`/item/${props.item.id}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
-    })
-    if (!res.ok) throw new Error('Failed to save edit')
+    const formats = { [activeTab.value]: editedText.value }
+    const edited = await api(itemPath(props.item.id), { method: 'PATCH', json: { formats } })
     isEditing.value = false
-    emit('toast', { title: 'Saved', message: `${activeTab.value} format updated successfully`, type: 'success' })
-    await fetchPreview(props.item.id)
-    emit('refresh')
+    emit('toast', { title: 'Saved', message: 'The item was changed' })
+    emit('edited', edited)
   } catch (err) {
-    console.error('Failed to save edit:', err)
-    emit('toast', { title: 'Error', message: 'Failed to save edit', type: 'error' })
+    console.error('Failed to save the edit:', err)
+    emit('toast', { title: 'The changes could not be saved', message: err.message, type: 'error' })
+  } finally {
+    isSaving.value = false
   }
-}
-
-const handlePreviewDblClick = () => {
-  if (isEditable.value) {
-    startEdit()
-  }
-}
-
-const getEnhancedHtml = (html) => {
-  if (!html) return html
-  const script = `<script>
-    document.addEventListener('dblclick', (e) => {
-      e.preventDefault();
-      parent.postMessage({ type: 'preview-dblclick' }, '*');
-    });
-  <\\/script>`
-  return html.includes('</body>') ? html.replace('</body>', `${script}</body>`) : `${html}${script}`
 }
 
 const handleMessage = (event) => {
-  if (event.data?.type === 'copy') {
-    navigator.clipboard.writeText(event.data.text).catch(console.error)
+  if (!previewFrame.value || event.source !== previewFrame.value.contentWindow) return
+  const { type, text, toast } = event.data ?? {}
+  if (type === 'copy') copyTextWithToast(String(text))
+  // Copying shows its own message.
+  if (type === 'toast' && toast?.type !== 'success') {
+    emit('toast', { title: String(toast?.message ?? toast), type: toast?.type })
   }
-  if (event.data?.type === 'toast') {
-    emit('toast', event.data.toast || { message: event.data.message, type: event.data.level || 'info' })
-  }
-  if (event.data?.type === 'preview-dblclick') {
-    handlePreviewDblClick()
-  }
+  if (type === 'edit') startEdit()
 }
 
-onMounted(() => {
-  window.addEventListener('message', handleMessage)
-})
+onMounted(() => window.addEventListener('message', handleMessage))
 
-import { onUnmounted } from 'vue'
 onUnmounted(() => {
   window.removeEventListener('message', handleMessage)
+  previewRequest?.abort()
 })
 </script>
 

@@ -11,15 +11,11 @@ You are a Vue 3 specialist working on the Clippy app's reactive logic and state 
 
 | File | Purpose |
 |------|---------|
-| `useClipboardItems.js` | Fetches and manages the main list of clipboard items |
-| `useClipboardActions.js` | Handles copying, deleting, and interacting with items |
-| `useClipboardPreview.js` | Manages the currently previewed item state |
-| `usePreviewLoader.js` | Handles asynchronous loading and aborting of preview content |
-| `useKeyboardHandling.js` | Manages global and component-level keyboard shortcuts |
-| `useCyclingMode.js` | Logic for Quick Paste / cycling through recent items |
-| `useListSelection.js` | Manages which item is currently selected in the UI |
-| `useTauriEvent.js` | Listens to backend Tauri events (e.g. database updates, window focus) |
-| `useWindowFocus.js` | Tracks application window focus state |
+| `useClipboardItems.js` | Loads, searches and pages through the list of items |
+| `useListSelection.js` | Selected item and scroll position |
+| `useModifierKeys.js` | Modifier keys that are held down |
+| `usePreviewLoader.js` | Loads previews and cancels the ones no longer needed |
+| `useTauriEvent.js` | Listens to a Tauri event until the component unmounts |
 | `index.js` | Exports all composables centrally |
 
 ## Code Style
@@ -49,26 +45,8 @@ export function useExampleComposable(options = {}) {
 }
 ```
 
-### AbortControllers for Async (usePreviewLoader pattern)
-```javascript
-let abortController = null;
-
-async function fetchWithAbort() {
-  if (abortController) {
-    abortController.abort();
-  }
-  abortController = new AbortController();
-  const signal = abortController.signal;
-  
-  try {
-    const result = await invoke('some_command');
-    if (signal.aborted) return;
-    // process result
-  } catch (err) {
-    if (!signal.aborted) throw err;
-  }
-}
-```
+### Cancellation
+Aborting a promise in the webview doesn't stop the backend. Start a newer request of the same kind, or call `cancel_preview`, to stop the previous one. Ignore results that are no longer current.
 
 ### Reactivity with `toValue`
 ```javascript
@@ -86,7 +64,7 @@ if (options.emitEvents.value) { ... }
 - **State Management**: Prefer local state returned from composables over global stores (Pinia is not used).
 - **Tauri IPC**: All backend interaction should happen through `@tauri-apps/api/core` `invoke`.
 - **Event Listeners**: Clean up Tauri event listeners on unmount.
-- **Race Conditions**: Use `AbortController` or request IDs for asynchronous operations that can be clobbered by rapid user input (e.g., fast scrolling through previews).
+- **Race Conditions**: Check that a result is still current after asynchronous operations that can be clobbered by rapid user input (e.g., fast scrolling through previews).
 
 ## Boundaries
 

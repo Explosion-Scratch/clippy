@@ -11,82 +11,14 @@ You are a Vue 3 specialist working on the dashboard's reactive logic.
 
 | File | Purpose |
 |------|---------|
-| `useClipboard.js` | Clipboard items CRUD operations |
+| `useClipboard.js` | Items, search, selection and live updates |
 
-## Code Style
+## Requests
 
-### Composable Pattern
-```javascript
-import { ref, computed, watch } from 'vue'
-
-export function useClipboard() {
-  const items = ref([])
-  const loading = ref(false)
-  const error = ref(null)
-  const searchQuery = ref('')
-  
-  const filteredItems = computed(() => {
-    if (!searchQuery.value) return items.value
-    const query = searchQuery.value.toLowerCase()
-    return items.value.filter(item => 
-      item.summary.toLowerCase().includes(query)
-    )
-  })
-  
-  async function fetchItems(options = {}) {
-    loading.value = true
-    error.value = null
-    try {
-      const params = new URLSearchParams(options)
-      const response = await fetch(`/api/items?${params}`)
-      if (!response.ok) throw new Error('Failed to fetch')
-      items.value = await response.json()
-    } catch (e) {
-      error.value = e.message
-    } finally {
-      loading.value = false
-    }
-  }
-  
-  async function copyItem(id) {
-    await fetch(`/api/items/${id}/copy`, { method: 'POST' })
-    await fetchItems()
-  }
-  
-  async function deleteItem(id) {
-    await fetch(`/api/items/${id}`, { method: 'DELETE' })
-    items.value = items.value.filter(i => i.id !== id)
-  }
-  
-  return {
-    items,
-    loading,
-    error,
-    searchQuery,
-    filteredItems,
-    fetchItems,
-    copyItem,
-    deleteItem,
-  }
-}
-```
-
-### Usage in Components
-```vue
-<script setup>
-import { onMounted } from 'vue'
-import { useClipboard } from '../composables/useClipboard'
-
-const { 
-  filteredItems, 
-  loading, 
-  fetchItems, 
-  searchQuery 
-} = useClipboard()
-
-onMounted(() => fetchItems())
-</script>
-```
+- Use `api()` from `../utils/api.js`. It throws for error responses.
+- Abort the previous request when the search, filter or selection changes, and ignore `isAbort` errors.
+- Live updates come from `/changes`. Don't poll `/items`.
+- Load lists with `compact=true`, full contents only for the selected item.
 
 ## Conventions
 
@@ -102,7 +34,7 @@ onMounted(() => fetchItems())
   - Handle loading and error states
   - Use computed for derived data
   - Return consistent interface
-  - Use fetch (not axios)
+  - Use `api()` (not axios)
 
 - ⚠️ **Ask first:**
   - Adding new composables

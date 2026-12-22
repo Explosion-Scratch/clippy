@@ -1,73 +1,39 @@
-use directories::ProjectDirs;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
-use time::{Duration, OffsetDateTime};
 
-const APP_NAME: &str = "get_clipboard";
-const ORGANIZATION: &str = "clippy";
+/// Holds the configuration and, by default, the history.
+const APP_SUPPORT_DIR: &str = "Library/Application Support/com.clippy.get_clipboard";
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AppConfig {
-    pub max_items: Option<usize>,
     pub override_data_dir: Option<PathBuf>,
-    pub pruning: Option<PrunePolicy>,
     pub version: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "mode", rename_all = "snake_case")]
-pub enum PrunePolicy {
-    MaxAge { days: u64 },
-    MaxCount { count: usize },
-}
-
-impl Default for PrunePolicy {
-    fn default() -> Self {
-        PrunePolicy::MaxCount { count: usize::MAX }
-    }
+    /// Settings this version does not know about are kept as they are.
+    #[serde(flatten)]
+    pub other: Map<String, Value>,
 }
 
 impl AppConfig {
-    pub fn data_dir(&self) -> PathBuf {
-        if let Some(path) = &self.override_data_dir {
-            return path.clone();
-        }
-        default_project_dirs().data_dir().to_path_buf()
-    }
-
-    pub fn ensure_dirs(&self) -> std::io::Result<()> {
-        std::fs::create_dir_all(self.data_dir())
-    }
-
-    pub fn should_prune(&self, total_items: usize) -> Option<PruneDirective> {
-        match self.pruning.clone().unwrap_or_default() {
-            PrunePolicy::MaxCount { count } if total_items > count => {
-                Some(PruneDirective::ByCount(total_items - count))
-            }
-            PrunePolicy::MaxAge { days } => {
-                let cutoff = OffsetDateTime::now_utc() - Duration::days(days as i64);
-                Some(PruneDirective::ByDate(cutoff))
-            }
-            _ => None,
+    pub fn data_dir(&self) -> Result<PathBuf> {
+        match &self.override_data_dir {
+            Some(path) => Ok(path.clone()),
+            None => Ok(app_support_dir()?),
         }
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub enum PruneDirective {
-    ByCount(usize),
-    ByDate(OffsetDateTime),
+pub fn home_dir() -> Result<PathBuf> {
+    std::env::home_dir()
+        .filter(|path| path.is_absolute())
+        .context("No home directory found")
 }
 
-pub fn default_project_dirs() -> ProjectDirs {
-    ProjectDirs::from("com", ORGANIZATION, APP_NAME)
-        .expect("Project directories should resolve on macOS")
+pub fn app_support_dir() -> Result<PathBuf> {
+    Ok(home_dir()?.join(APP_SUPPORT_DIR))
 }
 
 pub fn normalize_path(path: &Path) -> PathBuf {
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-    }
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }

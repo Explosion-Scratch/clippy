@@ -28,20 +28,22 @@ get_clipboard api # --port ___
 
 ## Storage
 
-Items are stored in `~/Library/Application Support/clippy/data/` organized by date and content hash:
+Items are stored in `~/Library/Application Support/com.clippy.get_clipboard/`, or in the directory you choose with `dir set` or `dir move`:
 
 ```
-data/
-├── 2025/12/
-│   ├── a1/b2/                          # First 4 chars of hash (2+2)
-│   │   └── a1b2c3d4e5f6.../            # Full SHA-256 hash
-│   │       ├── metadata.json           # Item metadata
-│   │       ├── text.txt                # Plain text
-│   │       ├── html.html               # HTML content (if copied)
-│   │       └── image.png               # Image (if applicable)
+objects/
+└── a1/b2/                      # First 4 characters of the hash (2+2)
+    └── a1b2c3d4e5f6…/          # SHA-256 of the contents
+        ├── metadata.json       # Dates, copy count, formats, summary
+        ├── text__content.txt   # One file per format
+        └── html__content.html
+index.log                       # Search index, rebuilt from objects/ if missing
+cache/                          # Thumbnails, safe to delete
 ```
 
-**Hash computation**: SHA-256 of all clipboard content (text + HTML + RTF + image bytes + file paths/sizes). This deduplicates identical copies—copying the same text twice updates `copy_count` and `last_seen` rather than creating duplicates.
+Copying the same content again updates `copy_count` and `last_seen` instead of creating a duplicate. The directories of items are the source of truth. Histories from older versions, which were organized by date, are converted automatically on first use.
+
+Contents that apps mark as confidential, such as passwords copied from a password manager, are not recorded.
 
 ---
 
@@ -51,15 +53,16 @@ data/
 
 | Command | Description |
 |---------|-------------|
-| `history` | List clipboard items (default command) |
-| `search <query>` | Full-text search |
+| `history` | List clipboard items |
+| `search <query>` | Search the full text of every item |
 | `show <selector>` | Display item details |
 | `copy <selector>` | Copy item to clipboard |
 | `paste <selector>` | Copy + simulate Cmd+V |
 | `delete <selector>` | Remove item |
 | `interactive` | TUI mode with live filtering |
+| `stats` | Statistics over the whole history |
 
-**Selectors**: Use index (`0` = most recent) or hash (`a1b2c3...`, min 6 chars).
+**Selectors**: An index (`0` = most recent), a hash or a search term. `delete` only accepts an index or a full hash.
 
 ### Service
 
@@ -78,9 +81,10 @@ get_clipboard service uninstall  # Remove plist
 get_clipboard dir get                        # Print data directory
 get_clipboard dir set /path/to/new           # Change directory (no move)
 get_clipboard dir move /path/to/new          # Move data to new location
+get_clipboard dir import /path/to/other      # Merge the items of another data directory
 get_clipboard export ./backup.json           # Export all items
 get_clipboard import ./backup.json           # Import items
-get_clipboard stats                          # Storage statistics
+get_clipboard stats                          # Statistics (--json for all details)
 ```
 
 ### API & Dashboard
@@ -116,14 +120,14 @@ get_clipboard show 4
 # Pipe
 get_clipboard show --image 0 > img.png
 
-# Delete by hash
-get_clipboard delete deadbeef
+# Delete the most recent item
+get_clipboard delete 0
 ```
 
 ### Search & Filtering
 
 ```bash
-# Search text content
+# Find items that contain all words, in any order
 get_clipboard search "meeting notes"
 
 # Regex search
@@ -140,6 +144,7 @@ get_clipboard history --html        # HTML only
 
 # Date range
 get_clipboard history --from 2025-12-01 --to 2025-12-05
+get_clipboard history --from 7d
 
 # Sort options
 get_clipboard history --sort copies   # Most copied first
@@ -177,16 +182,14 @@ get_clipboard interactive -q "password"
 - `Enter` Copy selected
 - `Shift+Enter` Copy selected and stay open
 - `Alt+Delete` / `Alt+Backspace` Delete item
-- `Ctrl+C` Quit
-- `Esc` Clear filter / Reset
+- `PageUp/PageDown`, `Home` Jump
+- `Ctrl+U` Clear the search
+- `Esc` / `Ctrl+C` Quit
 - Type to search automatically
 
 ### Scripting
 
 ```bash
-# Get latest text item content directly
-get_clipboard show 0 2>/dev/null | head -n -10
-
 # Find items containing URLs
 get_clipboard search --regex "https?://" --json | jq -r '.[].id'
 
@@ -206,30 +209,15 @@ get_clipboard show 0 > /tmp/clipboard.txt
 ### Statistics
 
 ```bash
-get_clipboard stats
-
-# Output:
-# Clipboard Statistics
-# ====================
-# Total items:    1523
-# Reported size:  45.2 MB
-# Storage size:   52.1 MB
-#
-# By type:
-#   text       1203
-#   image      245
-#   file       75
-#
-# Top 20 Largest Items (by storage):
-# Index    Type       Size         Summary
-# ----------------------------------------------------------------------
-# 42       image      2.34 MB      Image 2096x1084
-# 156      file       1.87 MB      3 files in ~/Downloads
+get_clipboard stats          # Report with charts
+get_clipboard stats --json   # Everything, including new items per day
 ```
+
+The report shows totals, streaks and the busiest day, new items by month, weekday and hour, and the most copied and largest items.
 
 ---
 
-## Global Flags
+## Common Flags
 
 | Flag | Description |
 |------|-------------|
@@ -250,13 +238,14 @@ Start with `get_clipboard api --port 3016`, then open `http://127.0.0.1:3016/das
 - Browse/search all clipboard items
 - View different formats (text, HTML, image, files)
 - Multi-select with Cmd+Click
-- Statistics with charts
+- Statistics with charts back to the first item
 - Import/export data
 - Configure data directory
 
 **Keyboard shortcuts:**
 - `/` Focus search
-- `Esc` Clear selection
+- `↑/↓` Select the previous or next item
+- `Esc` Close a dialog or clear the selection
 
 ---
 
@@ -266,12 +255,12 @@ REST API served on the same port as dashboard. See [API.md](API.md) for full doc
 
 Quick reference:
 ```bash
-curl localhost:3016/items?count=10              # List items
+curl "localhost:3016/items?count=10"            # List items
 curl localhost:3016/item/0                      # Get item metadata
 curl localhost:3016/item/0/data                 # Get full item data
-curl localhost:3016/search?query=test           # Search
+curl "localhost:3016/search?query=test"         # Search
 curl -X POST localhost:3016/item/0/copy         # Copy to clipboard
-curl -X DELETE localhost:3016/item/a1b2c3       # Delete item
+curl -X DELETE localhost:3016/item/0            # Delete item
 ```
 
 ---
@@ -280,11 +269,11 @@ curl -X DELETE localhost:3016/item/a1b2c3       # Delete item
 
 | Format | Storage | Searchable |
 |--------|---------|------------|
-| Plain text | `text.txt` | ✓ |
-| HTML | `html.html` | ✓ |
-| RTF | `rtf.rtf` | ✓ |
-| Images | `image.png` | — |
-| Files | `files.json` | Paths only |
+| Plain text | `text__content.txt` | ✓ |
+| HTML | `html__content.html` | ✓ |
+| RTF | `rtf__content.rtf` | ✓ |
+| Images | `image__full.png` | — |
+| Files | `files__paths.txt` | Paths only |
 
 Items can contain multiple formats simultaneously (e.g., copying from a browser gives both text and HTML).
 

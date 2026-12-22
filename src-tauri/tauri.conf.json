@@ -57,6 +57,7 @@
       },
       {
         "label": "welcome",
+        "create": false,
         "title": "Welcome to Clippy",
         "url": "/welcome",
         "width": 450,
@@ -75,6 +76,7 @@
       },
       {
         "label": "settings",
+        "create": false,
         "title": "Clippy Settings",
         "url": "/settings",
         "width": 400,
@@ -93,6 +95,7 @@
   "bundle": {
     "active": true,
     "targets": [
+      "app",
       "dmg"
     ],
     "externalBin": [

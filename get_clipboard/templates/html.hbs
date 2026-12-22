@@ -2,6 +2,8 @@
 <html>
 
 <head>
+    <!-- Copied markup may contain scripts. Only those with the nonce run. -->
+    <meta http-equiv="Content-Security-Policy" content="script-src 'nonce-{{nonce}}'">
     <style>
         {{>style.css}}
 
@@ -200,7 +202,7 @@
             {{{content}}}
         </div>
     </div>
-    <script>
+    <script nonce="{{nonce}}">
         {{> base_iframe.js }}
     </script>
 </body>

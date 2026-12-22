@@ -1,183 +1,107 @@
-import { ref, computed, toValue } from "vue";
+import { ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 
-const PAGE_SIZE = 30;
-const API_FAILURE_THRESHOLD = 3;
+const PAGE_SIZE = 40;
+/** A refresh reloads what was already loaded, up to this many items. */
+const MAX_REFRESH = 400;
 
-/**
- * Composable for managing clipboard items - loading, pagination, and CRUD operations.
- * Fully self-contained with its own state management.
- * 
- * @returns {Object} Clipboard items state and methods
- */
+function toItem(item) {
+    const isFile = item.type === "file" || item.type === "files";
+    return {
+        id: item.id,
+        text: item.summary ?? "",
+        lastCopied: Date.parse(item.date),
+        firstCopied: Date.parse(item.firstDate ?? item.date),
+        copies: item.copyCount ?? 1,
+        files: isFile && Array.isArray(item.data) ? item.data : [],
+        isImage: item.type === "image",
+        thumbnail: item.type === "image" ? item.data : null,
+        isHtml: item.detectedFormats?.includes("html") ?? false,
+    };
+}
+
+/** The history, or the matches for `searchQuery`, loaded page by page. */
 export function useClipboardItems() {
-    const allLoadedItems = ref([]);
+    const items = ref([]);
     const totalItems = ref(0);
+    const searchQuery = ref("");
+    const hasLoaded = ref(false);
+    const hasMore = ref(false);
     const isLoading = ref(false);
     const isLoadingMore = ref(false);
-    const searchQuery = ref("");
-    const apiStatus = ref('connected');
     const error = ref(null);
-    
-    let consecutiveApiFailures = 0;
+    let latest = 0;
 
-    function mapApiItem(item) {
-        const id = item.hash || item.id;
-        const idx = item.offset !== undefined ? item.offset : item.index;
-        const itemType = item.type;
+    const fetchPage = async (offset, limit) =>
+        (await invoke("get_history", { limit, offset, query: searchQuery.value })).map(toItem);
 
-        return {
-            id,
-            index: idx,
-            text: item.summary,
-            timestamp: new Date(item.lastSeen || item.date || Date.now()).getTime(),
-            byteSize: item.byteSize || item.size || 0,
-            copies: item.copyCount || 0,
-            firstCopied: item.timestamp 
-                ? new Date(item.timestamp).getTime() / 1000 
-                : new Date(item.date).getTime() / 1000,
-            data: item.data,
-            formats: {
-                imageData: itemType === "image",
-                files: ['file', 'files'].includes(itemType) ? [item.summary] : [],
-            }
-        };
-    }
-
-    async function loadItems(options = {}) {
-        const { append = false, preserveId = null, query = null } = options;
-        const searchTerm = query !== null ? toValue(query) : toValue(searchQuery);
-        
-        if (!append) {
-            isLoading.value = true;
-            error.value = null;
-        }
-        isLoadingMore.value = append;
-        
+    /**
+     * Load the list again. With `reset`, only the first page.
+     * Resolves to false when the result was not used.
+     */
+    async function load({ reset = false } = {}) {
+        const request = ++latest;
+        const limit = reset
+            ? PAGE_SIZE
+            : Math.min(Math.max(items.value.length, PAGE_SIZE), MAX_REFRESH);
+        isLoading.value = true;
+        isLoadingMore.value = false;
         try {
-            const offset = append ? allLoadedItems.value.length : 0;
-            const result = await invoke("get_history", {
-                limit: PAGE_SIZE,
-                offset,
-                query: searchTerm || null,
-                sort: "lastSeen",
-                order: "desc"
-            });
-            
-            consecutiveApiFailures = 0;
-            if (apiStatus.value === 'error') {
-                apiStatus.value = 'connected';
-            }
-            
-            const parsed = JSON.parse(result);
-            const mapped = parsed.map(mapApiItem);
-            
-            if (append) {
-                allLoadedItems.value = [...allLoadedItems.value, ...mapped];
-            } else {
-                allLoadedItems.value = mapped;
-            }
-            
-            const preserveIdValue = toValue(preserveId);
-            if (preserveIdValue) {
-                return allLoadedItems.value.findIndex(item => item.id === preserveIdValue);
-            }
-            return -1;
+            const page = await fetchPage(0, limit);
+            if (request !== latest) return false;
+            items.value = page;
+            hasMore.value = page.length === limit;
+            hasLoaded.value = true;
+            error.value = null;
+            return true;
         } catch (e) {
-            console.error("Failed to load clipboard items:", e);
-            error.value = e;
-            consecutiveApiFailures++;
-            if (consecutiveApiFailures >= API_FAILURE_THRESHOLD && apiStatus.value !== 'dismissed') {
-                apiStatus.value = 'error';
+            if (request === latest) {
+                console.error("Failed to load the history:", e);
+                error.value = String(e);
             }
-            return -1;
+            return false;
         } finally {
-            isLoading.value = false;
-            isLoadingMore.value = false;
+            if (request === latest) isLoading.value = false;
         }
     }
 
     async function loadMore() {
-        if (isLoadingMore.value || allLoadedItems.value.length >= totalItems.value) {
-            return false;
+        if (!hasMore.value || isLoading.value || isLoadingMore.value) return;
+        const request = latest;
+        isLoadingMore.value = true;
+        try {
+            const page = await fetchPage(items.value.length, PAGE_SIZE);
+            if (request !== latest) return;
+            // Items move when something is copied between two pages.
+            const known = new Set(items.value.map((item) => item.id));
+            items.value = items.value.concat(page.filter((item) => !known.has(item.id)));
+            hasMore.value = page.length === PAGE_SIZE;
+        } catch (e) {
+            if (request === latest) console.error("Failed to load more items:", e);
+        } finally {
+            if (request === latest) isLoadingMore.value = false;
         }
-        await loadItems({ append: true });
-        return true;
     }
 
     async function loadTotal() {
         try {
-            const count = await invoke("db_get_count");
-            totalItems.value = count;
-            return count;
+            totalItems.value = (await invoke("get_stats")).totalItems;
         } catch (e) {
-            console.error("Failed to load total items:", e);
-            totalItems.value = 0;
-            return 0;
+            console.error("Failed to count the items:", e);
         }
     }
-
-    async function deleteItem(idOrRef) {
-        const id = toValue(idOrRef);
-        try {
-            await invoke("delete_item", { selector: id.toString() });
-            allLoadedItems.value = allLoadedItems.value.filter(item => item.id !== id);
-            return true;
-        } catch (e) {
-            console.error("Failed to delete item:", e);
-            error.value = e;
-            return false;
-        }
-    }
-
-    async function restartApi() {
-        try {
-            await invoke("restart_api");
-            apiStatus.value = 'connected';
-            consecutiveApiFailures = 0;
-            await loadItems();
-            return true;
-        } catch (e) {
-            console.error("Failed to restart API:", e);
-            error.value = e;
-            return false;
-        }
-    }
-
-    function dismissApiError() {
-        apiStatus.value = 'dismissed';
-    }
-
-    function reset() {
-        allLoadedItems.value = [];
-        totalItems.value = 0;
-        searchQuery.value = "";
-        apiStatus.value = 'connected';
-        error.value = null;
-        consecutiveApiFailures = 0;
-    }
-
-    const items = computed(() => allLoadedItems.value);
-    const hasMore = computed(() => allLoadedItems.value.length < totalItems.value);
-    const isEmpty = computed(() => allLoadedItems.value.length === 0 && !isLoading.value);
 
     return {
         items,
-        allLoadedItems,
         totalItems,
+        searchQuery,
+        hasLoaded,
+        hasMore,
         isLoading,
         isLoadingMore,
-        searchQuery,
-        apiStatus,
         error,
-        hasMore,
-        isEmpty,
-        loadItems,
+        load,
         loadMore,
         loadTotal,
-        deleteItem,
-        restartApi,
-        dismissApiError,
-        reset
     };
 }

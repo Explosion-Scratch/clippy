@@ -24,10 +24,13 @@ pub trait ClipboardPlugin: Sync + Send {
     fn detail_log(&self, ctx: &PluginContext<'_>) -> Result<Vec<(String, String)>>;
 
     // Optional methods with defaults
-    fn searchable_text(&self, snapshot: &ClipboardSnapshot, capture: &PluginCapture) -> Option<String>;
     fn preview_template_name(&self) -> String;
-    fn get_preview_priority(&self) -> u8;
+    fn get_preview_format_order(&self) -> u8;
     fn get_preview_data(&self, ctx: &PluginContext<'_>) -> Result<Value>;
+    fn get_summary(&self, is_tty: bool, ctx: &PluginContext<'_>) -> Option<String>;
+    fn is_editable(&self) -> bool;
+    fn get_editable_text(&self, ctx: &PluginContext<'_>) -> Result<String>;
+    fn edit_item(&self, new_text: &str) -> Result<PluginImport>;
 }
 ```
 
@@ -53,10 +56,13 @@ pub trait ClipboardPlugin: Sync + Send {
 
 | Method | Default | Description |
 |--------|---------|-------------|
-| `searchable_text()` | Returns `capture.summary` | Text used for full-text search indexing |
 | `preview_template_name()` | `"{plugin_id}.hbs"` | Handlebars template file for preview rendering |
-| `get_preview_priority()` | `self.priority()` | Order in format tabs (lower = first) |
+| `get_preview_format_order()` | `self.priority()` | Order in format tabs (lower = first) |
 | `get_preview_data()` | Empty object `{}` | JSON data passed to the preview template |
+| `get_summary()` | Stored summary | One-line summary |
+| `is_editable()` | `true` | Whether `PATCH /item/:selector` accepts this format |
+| `get_editable_text()` | `export_json()` | Text shown when editing |
+| `edit_item()` | `import_json()` | Builds the item from edited text |
 
 ## Built-in Plugins
 
@@ -164,9 +170,9 @@ Create `templates/my_format.hbs`:
 <body>
     <div class="preview-container">
         <!-- Your preview content -->
-        {{{content}}}
+        {{content}}
     </div>
-    <script>
+    <script nonce="{{nonce}}">
         {{> base_iframe.js }}
     </script>
 </body>
@@ -182,7 +188,7 @@ pub struct PluginContext<'a> {
     pub metadata: &'a EntryMetadata,
     pub plugin_meta: &'a Value,
     pub item_dir: &'a Path,
-    pub stored_files: Vec<StoredFile>,
+    pub stored_files: &'a [StoredFile],
 }
 ```
 
@@ -202,7 +208,6 @@ pub struct PluginCapture {
     pub entry_kind: EntryKind,
     pub priority: u8,
     pub summary: Option<String>,
-    pub search_text: Option<String>,
     pub files: Vec<FileOutput>,
     pub metadata: Value,
     pub byte_size: u64,
@@ -213,6 +218,7 @@ pub struct PluginCapture {
 ## Preview System
 
 Plugins provide preview data via `get_preview_data()`. The returned JSON is merged with:
-- `interactive`: Boolean indicating full vs compact preview mode
+- `interactive`: `false` for previews without controls
+- `nonce`: Random value for the `nonce` attribute of the template's own scripts. Copied markup can't run scripts because it doesn't know the nonce
 
 Templates should handle both modes and use CSS variables from `style.css`.

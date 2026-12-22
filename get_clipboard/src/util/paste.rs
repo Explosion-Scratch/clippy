@@ -1,8 +1,7 @@
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use std::thread;
 use std::time::Duration;
 
-#[cfg(target_os = "macos")]
 pub fn simulate_paste() -> Result<()> {
     use objc2_core_graphics::{
         CGEvent, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation,
@@ -38,7 +37,7 @@ pub fn simulate_paste() -> Result<()> {
     // Post events to HID event tap with proper timing
     // Note: We assume the calling application has yielded focus or hidden its window
     // before calling this, otherwise we might paste into ourselves.
-    
+
     CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&cmd_down_event));
     thread::sleep(Duration::from_micros(2000));
     CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&v_down_event));
@@ -47,12 +46,5 @@ pub fn simulate_paste() -> Result<()> {
     thread::sleep(Duration::from_micros(2000));
     CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&cmd_up_event));
 
-    Ok(())
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn simulate_paste() -> Result<()> {
-    // Fallback or no-op for other platforms for now
-    println!("Paste simulation not implemented for this platform");
     Ok(())
 }

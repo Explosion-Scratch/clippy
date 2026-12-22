@@ -35,17 +35,11 @@ import { PhUploadSimple, PhCloudArrowUp, PhX } from '@phosphor-icons/vue'
 const emit = defineEmits(['close', 'import'])
 
 const handleFile = async (event) => {
-  const file = event.target.files[0]
+  const [file] = event.target.files
   if (!file) return
-  
-  try {
-    const text = await file.text()
-    const data = JSON.parse(text)
-    event.target.value = ''
-    emit('import', data)
-  } catch (error) {
-    console.error('Failed to import:', error)
-  }
+  const data = await file.text()
+  event.target.value = ''
+  emit('import', data)
 }
 </script>
 

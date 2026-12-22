@@ -20,7 +20,6 @@ You are a Vue 3 component specialist working on the marketing site's UI.
 | `PreviewWindow.vue` | Mock preview window |
 | `TerminalDisplay.vue` | Styled terminal output |
 | `FooterSection.vue` | Links and credits |
-| `HelloWorld.vue` | Example/placeholder |
 
 ## Code Style
 

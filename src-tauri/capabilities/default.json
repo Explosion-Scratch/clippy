@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Capability for the main window",
+  "description": "What the windows may do directly. Everything else goes through commands.",
   "windows": [
     "main",
     "settings",
@@ -9,40 +9,14 @@
     "welcome"
   ],
   "permissions": [
-    "macos-permissions:default",
     "core:default",
-    "core:window:allow-set-position",
-    "global-shortcut:allow-is-registered",
-    "global-shortcut:allow-register",
-    "global-shortcut:allow-unregister",
-    "core:window:allow-hide",
-    "core:window:allow-show",
-    "dialog:default",
-    "dialog:allow-message",
     "core:window:allow-close",
+    "core:window:allow-set-position",
     "core:window:allow-set-size",
-    "core:menu:allow-get",
-    "core:menu:allow-items",
-    {
-      "identifier": "shell:allow-execute",
-      "allow": [
-        {
-          "name": "get_clipboard",
-          "sidecar": true,
-          "args": true
-        }
-      ]
-    },
-    "shell:allow-spawn",
-    "shell:allow-kill",
-    "shell:allow-stdin-write",
-    "shell:allow-open",
-    "opener:default",
-    "opener:allow-open-path",
-    "opener:allow-open-url",
-    "store:allow-get",
-    "store:allow-set",
-    "store:allow-save",
-    "store:allow-load"
+    "dialog:allow-ask",
+    "dialog:allow-message",
+    "dialog:allow-open",
+    "dialog:allow-save",
+    "opener:default"
   ]
 }

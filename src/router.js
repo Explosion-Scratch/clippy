@@ -1,33 +1,12 @@
-import { createRouter, createWebHistory } from 'vue-router';
-import ClipboardManager from './components/ClipboardManager.vue';
-import Settings from './components/Settings.vue';
+import { createRouter, createWebHistory } from "vue-router";
 
-const routes = [
-  {
-    path: '/',
-    name: 'clipboard',
-    component: ClipboardManager
-  },
-  {
-    path: '/settings',
-    name: 'settings',
-    component: Settings
-  },
-  {
-    path: '/preview',
-    name: 'preview',
-    component: () => import('./components/PreviewWindow.vue')
-  },
-  {
-    path: '/welcome',
-    name: 'welcome',
-    component: () => import('./components/Welcome.vue')
-  }
-];
-
-const router = createRouter({
-  history: createWebHistory(),
-  routes
+/** Every window shows one of these pages. */
+export default createRouter({
+    history: createWebHistory(),
+    routes: [
+        { path: "/", component: () => import("./components/ClipboardManager.vue") },
+        { path: "/preview", component: () => import("./components/PreviewWindow.vue") },
+        { path: "/settings", component: () => import("./components/Settings.vue") },
+        { path: "/welcome", component: () => import("./components/Welcome.vue") },
+    ],
 });
-
-export default router;

@@ -6,15 +6,16 @@ mod text;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
-use anyhow::{anyhow, bail, Context, Result};
-use clipboard_rs::common::ClipboardContent;
-use once_cell::sync::Lazy;
+use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::clipboard::mac::ClipboardContent;
 use crate::clipboard::snapshot::{ClipboardSnapshot, FileOutput};
 use crate::data::model::EntryMetadata;
+use crate::util::cancel::CancelFlag;
 use crate::util::hash::sha256_bytes;
 
 pub use files::FILES_PLUGIN;
@@ -35,14 +36,6 @@ pub trait ClipboardPlugin: Sync + Send {
     fn export_json(&self, ctx: &PluginContext<'_>) -> Result<Value>;
     fn import_json(&self, format: &ClipboardJsonFormat) -> Result<PluginImport>;
     fn detail_log(&self, ctx: &PluginContext<'_>) -> Result<Vec<(String, String)>>;
-    fn searchable_text(
-        &self,
-        _snapshot: &ClipboardSnapshot,
-        capture: &PluginCapture,
-    ) -> Option<String> {
-        capture.summary.clone()
-    }
-
     fn preview_template_name(&self) -> String {
         format!("{}.hbs", self.id())
     }
@@ -91,7 +84,6 @@ pub struct PluginCapture {
     pub entry_kind: crate::data::model::EntryKind,
     pub priority: u8,
     pub summary: Option<String>,
-    pub search_text: Option<String>,
     pub files: Vec<FileOutput>,
     pub metadata: Value,
     pub byte_size: u64,
@@ -123,15 +115,11 @@ impl PluginCapture {
         }
 
         self.metadata = Value::Object(meta);
-        if self.search_text.is_none() {
-            self.search_text = self.summary.clone();
-        }
     }
 }
 
 #[derive(Debug)]
 pub struct StoredFile {
-    pub filename: String,
     pub path: PathBuf,
 }
 
@@ -211,7 +199,7 @@ pub struct ClipboardJsonFormat {
 pub struct ClipboardJsonFullItem {
     #[serde(default)]
     pub index: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "_index", default, skip_serializing_if = "Option::is_none")]
     pub _index: Option<usize>,
     #[serde(default)]
     pub id: Option<String>,
@@ -258,7 +246,7 @@ pub struct PreviewFormat {
     pub text: Option<String>,
 }
 
-static REGISTRY: Lazy<Vec<&'static dyn ClipboardPlugin>> = Lazy::new(|| {
+static REGISTRY: LazyLock<Vec<&'static dyn ClipboardPlugin>> = LazyLock::new(|| {
     vec![
         FILES_PLUGIN as &'static dyn ClipboardPlugin,
         IMAGE_PLUGIN as &'static dyn ClipboardPlugin,
@@ -285,9 +273,6 @@ pub fn capture_plugins(snapshot: &ClipboardSnapshot) -> Vec<PluginCapture> {
         if plugin.matches(snapshot) {
             if let Some(mut capture) = plugin.capture(snapshot) {
                 capture.finalize_metadata();
-                if capture.search_text.is_none() {
-                    capture.search_text = plugin.searchable_text(snapshot, &capture);
-                }
                 captures.push(capture);
             }
         }
@@ -320,14 +305,10 @@ pub fn rebuild_clipboard_contents(
             .ok_or_else(|| anyhow!("Missing plugin metadata for plugin {plugin_id}"))?;
         let plugin = plugin_by_id(&plugin_id)
             .ok_or_else(|| anyhow!("Unknown clipboard plugin {plugin_id}"))?;
-        let instance = PluginInstance::new(plugin, metadata, item_dir, plugin_meta)?;
+        let instance = PluginInstance::new(metadata, item_dir, plugin_meta)?;
         results.extend(plugin.to_clipboard_items(&instance.context())?);
     }
     Ok(results)
-}
-
-pub fn build_display_content(metadata: &EntryMetadata, item_dir: &Path) -> Result<DisplayContent> {
-    build_display_content_with_preference(metadata, item_dir, None)
 }
 
 pub fn build_display_content_with_preference(
@@ -366,7 +347,7 @@ pub fn build_summary(metadata: &EntryMetadata, item_dir: &Path, is_tty: bool) ->
         let Some(plugin) = plugin_by_id(&plugin_id) else {
             continue;
         };
-        let Ok(instance) = PluginInstance::new(plugin, metadata, item_dir, plugin_meta) else {
+        let Ok(instance) = PluginInstance::new(metadata, item_dir, plugin_meta) else {
             continue;
         };
         if let Some(summary) = plugin.get_summary(is_tty, &instance.context()) {
@@ -391,7 +372,7 @@ fn display_with_plugin(
         Some(plugin) => plugin,
         None => return Ok(None),
     };
-    let instance = PluginInstance::new(plugin, metadata, item_dir, plugin_meta)?;
+    let instance = PluginInstance::new(metadata, item_dir, plugin_meta)?;
     Ok(Some(plugin.display_content(&instance.context())?))
 }
 
@@ -412,22 +393,54 @@ fn json_with_plugin(
         Some(plugin) => plugin,
         None => return Ok(None),
     };
-    let instance = PluginInstance::new(plugin, metadata, item_dir, plugin_meta)?;
+    let instance = PluginInstance::new(metadata, item_dir, plugin_meta)?;
     let data = plugin.export_json(&instance.context())?;
-    Ok(Some(ClipboardJsonItem {
+    Ok(Some(json_item(
+        metadata,
+        item_path,
+        plugin.kind(),
+        data,
+        index,
+        real_index,
+    )))
+}
+
+pub fn json_item(
+    metadata: &EntryMetadata,
+    item_path: &Path,
+    item_type: &str,
+    data: Value,
+    index: usize,
+    real_index: Option<usize>,
+) -> ClipboardJsonItem {
+    ClipboardJsonItem {
         index,
         _index: real_index,
         id: metadata.hash.clone(),
         date: crate::util::time::format_iso(metadata.last_seen),
         firstDate: Some(crate::util::time::format_iso(metadata.first_seen)),
-        item_type: plugin.kind().to_string(),
+        item_type: item_type.to_string(),
         size: metadata.byte_size,
         dataPath: item_path.to_string_lossy().to_string(),
         data,
         summary: metadata.summary.clone(),
         copyCount: Some(metadata.copy_count),
         detectedFormats: Some(metadata.detected_formats.clone()),
-    }))
+    }
+}
+
+/// Exports are a list of items; the CLI wraps them in an object.
+pub fn parse_export(json: &str) -> Result<Vec<ClipboardJsonFullItem>> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Export {
+        Wrapped { items: Vec<ClipboardJsonFullItem> },
+        List(Vec<ClipboardJsonFullItem>),
+    }
+    let export = serde_json::from_str(json).context("Not a clipboard export")?;
+    Ok(match export {
+        Export::Wrapped { items } | Export::List(items) => items,
+    })
 }
 
 pub fn build_detail_log(
@@ -439,7 +452,7 @@ pub fn build_detail_log(
         for plugin_id in order {
             if let Some(plugin_meta) = map.get(&plugin_id) {
                 if let Some(plugin) = plugin_by_id(&plugin_id) {
-                    let instance = PluginInstance::new(plugin, metadata, item_dir, plugin_meta)?;
+                    let instance = PluginInstance::new(metadata, item_dir, plugin_meta)?;
                     return plugin.detail_log(&instance.context());
                 }
             }
@@ -511,7 +524,7 @@ pub fn build_full_json_item(
         let Some(plugin) = plugin_by_id(&plugin_id) else {
             continue;
         };
-        let instance = PluginInstance::new(plugin, metadata, item_dir, plugin_meta)?;
+        let instance = PluginInstance::new(metadata, item_dir, plugin_meta)?;
         let data = plugin.export_json(&instance.context())?;
         formats.push(ClipboardJsonFormat {
             plugin_id: plugin.id().to_string(),
@@ -544,6 +557,7 @@ pub fn build_full_json_item(
 pub fn build_preview_formats(
     metadata: &EntryMetadata,
     item_dir: &Path,
+    cancel: &CancelFlag,
 ) -> Result<Vec<PreviewFormat>> {
     let mut previews = Vec::new();
 
@@ -551,26 +565,27 @@ pub fn build_preview_formats(
         .ok_or_else(|| anyhow!("Missing plugin metadata for {}", metadata.hash))?;
 
     for plugin_id in order {
+        cancel.check()?;
         let Some(plugin_meta) = map.get(&plugin_id) else {
             continue;
         };
         let Some(plugin) = plugin_by_id(&plugin_id) else {
             continue;
         };
-        let instance = PluginInstance::new(plugin, metadata, item_dir, plugin_meta)?;
+        let instance = PluginInstance::new(metadata, item_dir, plugin_meta)?;
         let data = plugin.get_preview_data(&instance.context())?;
 
         let text = if plugin.id() == "text" {
-            data.get("raw_text").and_then(|v| v.as_str()).map(String::from)
+            data.get("raw_text")
+                .and_then(|v| v.as_str())
+                .map(String::from)
         } else if plugin.id() == "files" {
-            data.get("files")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|f| f.get("path").and_then(|p| p.as_str()))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                })
+            data.get("files").and_then(|v| v.as_array()).map(|arr| {
+                arr.iter()
+                    .filter_map(|f| f.get("path").and_then(|p| p.as_str()))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
         } else if plugin.is_editable() {
             plugin.get_editable_text(&instance.context()).ok()
         } else {
@@ -652,7 +667,6 @@ pub fn extract_plugin_meta(
 }
 
 struct PluginInstance<'a> {
-    plugin: &'static dyn ClipboardPlugin,
     metadata: &'a EntryMetadata,
     plugin_meta: &'a Value,
     item_dir: &'a Path,
@@ -661,14 +675,12 @@ struct PluginInstance<'a> {
 
 impl<'a> PluginInstance<'a> {
     fn new(
-        plugin: &'static dyn ClipboardPlugin,
         metadata: &'a EntryMetadata,
         item_dir: &'a Path,
         plugin_meta: &'a Value,
     ) -> Result<Self> {
         let stored_files = load_plugin_files(item_dir, plugin_meta)?;
         Ok(Self {
-            plugin,
             metadata,
             plugin_meta,
             item_dir,
@@ -691,14 +703,12 @@ pub fn load_plugin_files(item_dir: &Path, plugin_meta: &Value) -> Result<Vec<Sto
         Some(Value::Array(array)) => array
             .iter()
             .filter_map(Value::as_str)
-            .map(|name| {
-                let path = item_dir.join(name);
-                Ok(StoredFile {
-                    filename: name.to_string(),
-                    path,
-                })
+            // Stored files never live outside the item directory.
+            .filter(|name| !name.contains('/'))
+            .map(|name| StoredFile {
+                path: item_dir.join(name),
             })
-            .collect::<Result<Vec<_>>>()?,
+            .collect(),
         _ => Vec::new(),
     };
     Ok(stored_files)

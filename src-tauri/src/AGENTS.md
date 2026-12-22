@@ -7,24 +7,7 @@ You are a Rust specialist working on Clippy's Tauri backend modules.
 - **Purpose:** Native macOS functionality for the Clippy app
 - **Pattern:** Each file is a focused module with related functionality
 
-### Module Responsibilities
-
-| File | Responsibility |
-|------|----------------|
-| `lib.rs` | Main entry, plugin setup, Tauri commands |
-| `sidecar.rs` | Sidecar process management and API proxy |
-| `settings.rs` | User settings persistence |
-| `tray.rs` | System tray menu and icon management |
-| `preview.rs` | Preview window content and rendering |
-| `visibility.rs` | macOS window visibility helpers |
-| `windows.rs` | Window creation and management |
-| `paste.rs` | CoreGraphics keyboard simulation |
-| `accessibility.rs` | macOS accessibility checks |
-| `api.rs` | API URL helpers |
-| `polling.rs` | Clipboard change polling |
-| `shortcut.rs` | Global hotkey utilities |
-| `clipboard.rs` | Clipboard utilities |
-| `main.rs` | Binary entry point |
+See the module table in [../AGENTS.md](../AGENTS.md).
 
 ## Code Style
 
@@ -55,53 +38,6 @@ fn load_settings() -> Result<Settings, String> {
 }
 ```
 
-### Async Patterns
-```rust
-// Use spawn_blocking for CPU-intensive or blocking operations
-tauri::async_runtime::spawn_blocking(|| {
-    // Simulate keypress (blocking CGEvent operations)
-    simulate_paste()
-}).await.map_err(|e| e.to_string())?
-```
-
-## Key Patterns
-
-### Sidecar Communication (`sidecar.rs`)
-```rust
-// All sidecar calls go through HTTP API
-pub async fn get_items() -> Result<Vec<Item>, String> {
-    let url = format!("{}/items", api::base_url());
-    reqwest::get(&url).await?.json().await.map_err(|e| e.to_string())
-}
-```
-
-### Window Visibility (`visibility.rs`)
-```rust
-// macOS-specific show/hide with activation policy changes
-pub fn show_main_window(window: &WebviewWindow) -> Result<(), String> {
-    window.show()?;
-    // Set activation policy to Accessory for popup behavior
-    Ok(())
-}
-```
-
-### Paste Simulation (`paste.rs`)
-```rust
-// CoreGraphics event simulation
-pub fn simulate_paste() -> Result<(), String> {
-    // Create and post CGEvent for Cmd+V
-}
-```
-
-### Static Initialization
-```rust
-// Use OnceLock for efficient static resource initialization
-static REGEX: OnceLock<Regex> = OnceLock::new();
-fn get_regex() -> &'static Regex {
-    REGEX.get_or_init(|| Regex::new("pattern").unwrap())
-}
-```
-
 ## Boundaries
 
 - ✅ **Always do:**
@@ -116,5 +52,5 @@ fn get_regex() -> &'static Regex {
 
 - 🚫 **Never do:**
   - Use `.unwrap()` or `.expect()`
-  - Call sidecar API from multiple modules (centralize in `sidecar.rs`)
+  - Create HTTP clients outside `api.rs`
   - Add platform-specific code without `#[cfg(target_os = "macos")]`
