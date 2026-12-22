@@ -10,6 +10,8 @@ use tokio::sync::Notify;
 
 const FIRST_RETRY: Duration = Duration::from_millis(500);
 const LAST_RETRY: Duration = Duration::from_secs(30);
+const STOP_CHECKS: u32 = 30;
+const STOP_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Default)]
 pub struct ApiProcess {
@@ -30,6 +32,9 @@ pub fn tool_path() -> Result<PathBuf, String> {
 
 pub fn start_api(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
+        if let Err(e) = stop_previous_api().await {
+            eprintln!("Failed to stop the previous API: {e}");
+        }
         let restart = &app.state::<ApiProcess>().restart;
         let mut delay = FIRST_RETRY;
         loop {
@@ -47,6 +52,43 @@ pub fn start_api(app: AppHandle) {
             }
         }
     });
+}
+
+/// An API that is already running may belong to an older version of the app. It
+/// would keep the port and go on answering with outdated code. Only done once
+/// at launch, so two running copies of the app don't keep stopping each other.
+async fn stop_previous_api() -> Result<(), String> {
+    for check in 0..STOP_CHECKS {
+        let pids = running_apis().await?;
+        if pids.is_empty() {
+            return Ok(());
+        }
+        if check == 0 {
+            Command::new("/bin/kill")
+                .args(&pids)
+                .status()
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        tokio::time::sleep(STOP_CHECK_INTERVAL).await;
+    }
+    Err("It is still running".to_string())
+}
+
+/// Process ids of every `get_clipboard` that listens on the port of the API.
+async fn running_apis() -> Result<Vec<String>, String> {
+    let port = format!("-iTCP:{}", api::API_PORT);
+    let output = Command::new("/usr/sbin/lsof")
+        .args(["-nP", "-t", "-a", "-c", "get_clipboard", &port])
+        .arg("-sTCP:LISTEN")
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .map_err(|e| format!("Failed to run lsof: {e}"))?;
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .map(str::to_string)
+        .collect())
 }
 
 /// Runs until the process ends or a restart is requested.

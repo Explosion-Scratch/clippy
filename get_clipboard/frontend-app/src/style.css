@@ -8,3 +8,23 @@
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
+
+@layer components {
+  .action {
+    @apply inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium text-gray-700 whitespace-nowrap transition-colors;
+    @apply hover:bg-stone-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-blue-500;
+    @apply disabled:opacity-40 disabled:pointer-events-none;
+  }
+
+  .action.primary {
+    @apply bg-stone-800 text-white hover:bg-stone-700;
+  }
+
+  .action.danger {
+    @apply bg-red-600 text-white hover:bg-red-700;
+  }
+
+  .action.hover-danger {
+    @apply hover:bg-red-50 hover:text-red-700;
+  }
+}

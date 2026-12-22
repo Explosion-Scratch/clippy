@@ -12,12 +12,14 @@ install:
 	@echo "Building Tauri app..."
 	@bun install
 	@./build-sidecar.sh
-	@bun run tauri build
+	@bun run tauri build --bundles app
 	@echo "Installing $(APP_NAME) to $(APPLICATIONS_DIR)..."
 	@if [ -d "$(APP_BUNDLE)" ]; then \
+		pkill -x $(APP_NAME) || true; \
 		rm -rf "$(APPLICATIONS_DIR)/$(APP_NAME).app"; \
 		cp -R "$(APP_BUNDLE)" "$(APPLICATIONS_DIR)/$(APP_NAME).app"; \
-		echo "✅ $(APP_NAME) installed to $(APPLICATIONS_DIR)/$(APP_NAME).app"; \
+		open "$(APPLICATIONS_DIR)/$(APP_NAME).app"; \
+		echo "✅ $(APP_NAME) installed to $(APPLICATIONS_DIR)/$(APP_NAME).app and started"; \
 	else \
 		echo "❌ Error: App bundle not found at $(APP_BUNDLE)"; \
 		echo "   Please check src-tauri/target/release/bundle/ for the built app"; \

@@ -53,19 +53,20 @@ compile-templates:
 install-app:
     #!/usr/bin/env bash
     set -euo pipefail
-    just build
-    DMG_PATH=$(ls src-tauri/target/release/bundle/dmg/*.dmg | head -n 1)
-    echo "Mounting $DMG_PATH..."
-    MOUNT_POINT=$(hdiutil attach "$DMG_PATH" | grep -o '/Volumes/.*' | head -n 1)
-    echo "Mounted at $MOUNT_POINT"
-    APP_PATH=$(ls -d "$MOUNT_POINT"/*.app | head -n 1)
-    APP_NAME=$(basename "$APP_PATH")
+    bun install
+    ./build-sidecar.sh
+    # Only the app is needed here, not the disk image.
+    bun run tauri build --bundles app
+    APP_NAME="clippy.app"
+    BUNDLE="src-tauri/target/release/bundle/macos/$APP_NAME"
+    # A running copy would stay in memory, together with its API server.
+    pkill -x clippy || true
     echo "Installing $APP_NAME to /Applications/..."
     rm -rf "/Applications/$APP_NAME"
-    cp -R "$APP_PATH" /Applications/
-    echo "Detaching $MOUNT_POINT..."
-    hdiutil detach "$MOUNT_POINT"
-    echo "✅ $APP_NAME installed to /Applications/"
+    cp -R "$BUNDLE" /Applications/
+    # Opening the app starts its new API server and clipboard watcher.
+    open "/Applications/$APP_NAME"
+    echo "✅ $APP_NAME installed to /Applications/ and started"
 
 # Install the binary
 install-binary:

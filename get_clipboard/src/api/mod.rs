@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
 use std::net::SocketAddr;
+use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::sync::{LazyLock, OnceLock};
 
@@ -189,6 +190,10 @@ struct ListQuery {
     /// Only items that were new between these days, for example `2026-05-31`.
     added_from: Option<String>,
     added_to: Option<String>,
+    /// Hours (0-23) and days of the week (1-7 from Monday) in which items were
+    /// new, for example `9-17` or `6`.
+    added_hours: Option<String>,
+    added_weekdays: Option<String>,
     /// Return thumbnails and text excerpts instead of full contents.
     compact: Option<String>,
 }
@@ -214,6 +219,27 @@ impl ListQuery {
             .then(|| (from.unwrap_or(Date::MIN), to.unwrap_or(Date::MAX))))
     }
 
+    fn cycle(
+        value: Option<&String>,
+        name: &str,
+        allowed: RangeInclusive<u8>,
+    ) -> Result<Option<(u8, u8)>, ApiError> {
+        let Some(value) = value else {
+            return Ok(None);
+        };
+        let (first, last) = value.split_once('-').unwrap_or((value, value));
+        match (first.trim().parse(), last.trim().parse()) {
+            (Ok(first), Ok(last)) if allowed.contains(&first) && allowed.contains(&last) => {
+                Ok(Some((first, last)))
+            }
+            _ => Err(ApiError::BadRequest(format!(
+                "{name} must be a number or a range between {} and {}",
+                allowed.start(),
+                allowed.end()
+            ))),
+        }
+    }
+
     fn is_compact(&self) -> bool {
         self.compact.as_deref() == Some("true")
     }
@@ -229,8 +255,11 @@ impl ListQuery {
             offset: Self::number(self.offset.as_ref(), "offset")?.unwrap_or(0),
             limit: Self::number(self.count.as_ref(), "count")?,
             added: self.added()?,
+            added_hours: Self::cycle(self.added_hours.as_ref(), "added_hours", 0..=23)?,
+            added_weekdays: Self::cycle(self.added_weekdays.as_ref(), "added_weekdays", 1..=7)?,
             sort: match self.sort.as_deref() {
                 Some("copies") => SortOrder::Copies,
+                Some("size") => SortOrder::Size,
                 Some("type") => SortOrder::Type,
                 Some("relevance") => SortOrder::Relevance,
                 _ => SortOrder::Date,
@@ -252,6 +281,7 @@ fn add_formats(filter: &mut SelectionFilter, formats: Option<&str>) {
             "image" => filter.include_image = true,
             "file" | "files" => filter.include_file = true,
             "html" => filter.include_html = true,
+            "other" => filter.include_other = true,
             other => filter.include_formats.push(other.to_string()),
         }
     }
@@ -570,7 +600,11 @@ async fn delete_all_items(Query(params): Query<DeleteAllQuery>) -> Result<Json<V
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct EditItemRequest {
-    formats: HashMap<String, String>,
+    /// New text per format. `null` removes a format.
+    formats: HashMap<String, Option<String>>,
+    /// Add the edited version as a new item instead of replacing this one.
+    #[serde(default)]
+    keep_original: bool,
 }
 
 async fn patch_item(
@@ -582,6 +616,12 @@ async fn patch_item(
         let metadata = store::load_metadata(&hash)?;
         let mut item = full_item_json(&metadata, None)?;
         for (plugin_id, text) in payload.formats {
+            let Some(text) = text else {
+                item.formats.retain(|format| format.plugin_id != plugin_id);
+                // Derived again from the formats that are left.
+                item.detected_formats.clear();
+                continue;
+            };
             let is_editable =
                 plugins::plugin_by_id(&plugin_id).is_some_and(|plugin| plugin.is_editable());
             let format = item
@@ -594,15 +634,26 @@ async fn patch_item(
             format.data = Value::String(text);
             format.metadata = Value::Null;
         }
+        if item.formats.is_empty() {
+            return Err(ApiError::BadRequest(
+                "An item needs at least one format".into(),
+            ));
+        }
         // The id is derived from the contents and changes with them.
         item.id = None;
         item.summary = None;
         item.search_text = None;
         item.sources = vec!["edit".to_string()];
 
+        if payload.keep_original {
+            item.date = None;
+            item.first_date = None;
+            item.copy_count = None;
+        }
+
         // The original is only removed once the edited version is stored.
         let edited = store::store_json_item(&item)?;
-        if edited.hash != hash {
+        if edited.hash != hash && !payload.keep_original {
             store::delete_entry(&hash)?;
         }
         let located = locate_any(&edited.hash)?;

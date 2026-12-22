@@ -70,12 +70,15 @@
       </div>
     </main>
     
-    <StatsModal 
-      v-if="showStatsModal"
-      :stats="stats"
-      @close="showStatsModal = false"
-      @load-item="loadItemById"
-    />
+    <!-- Keeps the selection while one of the items is looked at. -->
+    <KeepAlive>
+      <StatsModal
+        v-if="showStatsModal"
+        :stats="stats"
+        @close="showStatsModal = false"
+        @load-item="loadItemById"
+      />
+    </KeepAlive>
     
     <ImportModal 
       v-if="showImportModal"

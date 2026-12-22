@@ -84,9 +84,13 @@ async fn copy(id: &str, plain: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Returns the edited item. Its id differs from the previous one.
+/// Returns the edited item. Its id differs from the previous one. Formats
+/// without a text are removed.
 #[tauri::command]
-pub async fn edit_item(id: String, formats: HashMap<String, String>) -> Result<Value, String> {
+pub async fn edit_item(
+    id: String,
+    formats: HashMap<String, Option<String>>,
+) -> Result<Value, String> {
     let request = api::request(Method::PATCH, &api::item_path(&id, ""));
     api::json(request.json(&json!({ "formats": formats }))).await
 }

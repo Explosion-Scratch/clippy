@@ -1,154 +1,113 @@
 <template>
   <div class="flex-[2] bg-white flex flex-col h-full overflow-hidden relative">
     <div v-if="!item" class="absolute inset-0 flex flex-col items-center justify-center text-gray-300 select-none">
-      <PhMouseSimple :size="64" class="mb-4" />
-      <p class="text-sm text-gray-400">Select an item to view details</p>
+      <PhMouseSimple :size="40" class="mb-3" />
+      <p class="text-sm text-gray-400">Select an item to see it here</p>
     </div>
 
-    <div v-else class="flex flex-col h-full">
-      <div class="px-6 py-4 border-b border-gray-200 bg-white flex-shrink-0">
-        <div class="flex items-center justify-between mb-4">
-          <div class="flex items-center gap-3">
-            <button 
-              v-if="showBackButton"
-              @click="$emit('back')"
-              class="p-2 -ml-2 hover:bg-gray-100 rounded-lg text-gray-600"
-            >
-              <PhArrowLeft :size="20" />
-            </button>
-            <div class="p-2 bg-gradient-to-br from-gray-100 to-gray-50 rounded-lg shadow-sm">
-              <PhTextT v-if="item.type === 'text'" :size="24" />
-              <PhImageIcon v-else-if="item.type === 'image'" :size="24" />
-              <PhFileIcon v-else-if="item.type === 'file'" :size="24" />
-              <PhCube v-else :size="24" />
-            </div>
-            <div>
-              <h1 class="text-lg font-semibold text-gray-900 capitalize">
-                {{ item.type }} Item
-              </h1>
-              <div class="text-xs text-gray-500 flex items-center gap-2 flex-wrap">
-                <span>{{ new Date(item.date).toLocaleString() }}</span>
-                <span v-if="item.firstDate">•</span>
-                <span v-if="item.firstDate">First: {{ new Date(item.firstDate).toLocaleString() }}</span>
-                <span>•</span>
-                <span>{{ formatBytes(item.size) }}</span>
-                <span v-if="item.copyCount">•</span>
-                <span v-if="item.copyCount">{{ item.copyCount }} {{ item.copyCount === 1 ? 'copy' : 'copies' }}</span>
-                <span>•</span>
-                <span 
-                  class="font-mono cursor-pointer hover:text-blue-500 hover:underline" 
-                  @click.stop="copyTextWithToast(item.id)"
-                  title="Click to copy hash"
-                >
-                  {{ item.id.substring(0, 8) }}
-                </span>
-              </div>
-            </div>
-          </div>
-          <div class="flex items-center gap-2">
-            <button 
-              v-if="!isEditing && isEditable"
-              @click="startEdit" 
-              class="btn-icon bg-stone-500/10 hover:bg-stone-500/10 transition-colors duration-200 text-slate-900"
-              title="Edit Item"
-            >
-              <PhPencil :size="18" />
-            </button>
-            <button 
-              @click="$emit('copy', item.id)" 
-              class="btn-icon bg-stone-500/10 hover:bg-stone-500/10 transition-colors duration-200 text-slate-900"
-              title="Copy Item"
-            >
-              <PhCopy :size="18" />
-            </button>
-            <button 
-              @click="$emit('delete', item.id)" 
-              class="btn-icon bg-white border border-gray-200 hover:bg-red-50 hover:border-red-200 text-red-600"
-              title="Delete Item"
-            >
-              <PhTrash :size="18" />
-            </button>
-          </div>
-        </div>
-
-        <div v-if="previewData?.formatsOrder?.length > 0" class="flex items-end gap-1 overflow-x-auto scrollbar-thin">
-          <button 
-            v-for="format in previewData.formatsOrder" 
-            :key="format"
-            @click="activeTab = format"
-            class="px-4 py-2 text-xs font-medium rounded-t-lg border-t border-x transition-all capitalize"
-            :class="activeTab === format 
-              ? 'bg-white border-gray-200 text-gray-900 relative top-[1px] shadow-sm' 
-              : 'border-transparent text-gray-500 hover:bg-gray-50'"
+    <template v-else>
+      <header class="px-4 py-3 border-b border-gray-200 flex-shrink-0 space-y-3">
+        <div class="flex items-center gap-3">
+          <button
+            v-if="showBackButton"
+            @click="$emit('back')"
+            title="Back to the list"
+            class="p-2 -ml-2 hover:bg-gray-100 rounded-lg text-gray-600"
           >
-            {{ format }}
+            <PhArrowLeft :size="18" />
           </button>
-        </div>
-      </div>
-
-      <div class="flex-1 bg-gray-50 p-6 min-h-0 flex flex-col">
-        <div class="flex-1 bg-white rounded-xl border border-gray-200 shadow-sm overflow-hidden flex flex-col max-w-4xl mx-auto w-full relative group">
-
-          <div v-if="isEditing" class="flex-1 flex flex-col p-4">
-            <textarea 
-              v-model="editedText"
-              class="flex-1 w-full p-3 border border-gray-200 rounded-lg font-mono text-sm resize-none focus:outline-none focus:ring-2 focus:ring-blue-500"
-            ></textarea>
-            <div class="flex justify-end gap-2 mt-4">
-              <button @click="isEditing = false" class="px-4 py-2 text-sm bg-gray-100 rounded-lg hover:bg-gray-200">Cancel</button>
-              <button @click="saveEdit" :disabled="isSaving" class="px-4 py-2 text-sm bg-blue-500 text-white rounded-lg hover:bg-blue-600">Save</button>
-            </div>
-          </div>
-
-          <template v-else>
-            <div class="flex-1 relative bg-white">
-               <div v-if="previewLoading" class="absolute inset-0 flex items-center justify-center bg-white z-10">
-                <div class="spinner w-8 h-8" />
-              </div>
-              
-              <div v-if="error" class="absolute inset-0 flex items-center justify-center text-red-500 p-4 text-center">
-                <p>Error loading preview: {{ error }}</p>
-              </div>
-
-              <!-- Copied HTML must not get access to the API, so no allow-same-origin. -->
-              <iframe 
-                v-if="previewData && activeTab && previewData.data[activeTab]"
-                :key="`${item.id}-${activeTab}`"
-                :srcdoc="previewData.data[activeTab].html"
-                ref="previewFrame"
-                class="w-full h-full border-none bg-white block" 
-                sandbox="allow-scripts"
-              ></iframe>
-            </div>
-
-            <div class="absolute right-4 top-4 opacity-0 group-hover:opacity-100 transition-opacity z-20">
-              <button 
-                @click="copyCurrentContent" 
-                class="bg-white/90 border border-gray-200 shadow-sm px-3 py-1.5 rounded-lg text-xs hover:bg-gray-100 flex items-center gap-2 font-medium text-gray-700"
-              >
-                <PhCopy :size="14" /> 
-                {{ activeTab === 'image' ? 'Copy Image' : 'Copy Content' }}
+          <div class="min-w-0 flex-1">
+            <h1 class="text-sm font-semibold text-gray-900">{{ editor ? `Editing ${typeLabel.toLowerCase()}` : typeLabel }}</h1>
+            <div class="text-xs text-gray-500 truncate">
+              <span :title="item.firstDate && `First copied ${formatDate(item.firstDate)}`">{{ formatDate(item.date) }}</span>
+              · {{ formatBytes(item.size) }}
+              <template v-if="item.copyCount > 1"> · copied {{ item.copyCount.toLocaleString() }} times</template>
+              ·
+              <button class="font-mono hover:text-gray-900 hover:underline" title="Copy the ID of this item" @click="copyText(item.id, 'ID copied')">
+                {{ item.id.substring(0, 8) }}
               </button>
             </div>
-            
-            <div class="bg-gray-50 border-t border-gray-100 px-4 py-2 text-[10px] text-gray-500 flex gap-4 font-mono flex-shrink-0">
-              <div v-if="previewData?.kind">KIND: {{ previewData.kind }}</div>
-              <div v-if="activeTab">FORMAT: {{ activeTab }}</div>
-            </div>
-          </template>
+          </div>
+
+          <div v-if="isConfirmingDelete" class="flex items-center gap-2" @keydown.esc.stop="isConfirmingDelete = false">
+            <span class="text-xs text-gray-700">Delete permanently?</span>
+            <button class="action" @click="isConfirmingDelete = false">Cancel</button>
+            <button ref="confirmButton" class="action danger" @click="confirmDelete">Delete</button>
+          </div>
+          <div v-else-if="!editor" class="flex items-center gap-2">
+            <button class="action hover-danger" title="Delete this item from the history" @click="askDelete">
+              <PhTrash :size="14" /> Delete
+            </button>
+            <button
+              v-if="editFormat"
+              class="action"
+              title="Change the contents (or double-click them)"
+              :disabled="isOpeningEditor"
+              @click="startEdit"
+            >
+              <PhPencilSimple :size="14" /> Edit
+            </button>
+            <button class="action primary" title="Put this item on the clipboard with all its formats" @click="$emit('copy', item.id)">
+              <PhCopy :size="14" /> Copy
+            </button>
+          </div>
         </div>
+
+        <div v-if="tabs.length > 1" class="flex items-center gap-2">
+          <span class="text-xs text-gray-500">{{ editor ? 'Edit' : 'View' }}</span>
+          <SegmentedControl label="Format" :options="tabs" :value="activeTab" @select="activeTab = $event" />
+          <button
+            v-if="!editor && copyLabel && previewData.data[activeTab]?.text"
+            class="ml-auto text-xs text-gray-500 hover:text-gray-900 hover:underline"
+            @click="copyText(previewData.data[activeTab].text, `${FORMATS[activeTab].label} copied`)"
+          >
+            {{ copyLabel }}
+          </button>
+        </div>
+      </header>
+
+      <ItemEditor
+        v-if="editor"
+        :key="editor.id"
+        :editor="editor"
+        :format="activeTab"
+        :is-saving="isSaving"
+        @save="saveEdit"
+        @cancel="editor = null"
+      />
+
+      <div v-else class="flex-1 min-h-0 relative">
+        <div v-if="previewLoading" class="absolute inset-0 flex items-center justify-center">
+          <div class="spinner w-6 h-6" />
+        </div>
+        <p v-else-if="error" class="absolute inset-0 flex items-center justify-center text-sm text-red-600 p-6 text-center">
+          The preview could not be loaded: {{ error }}
+        </p>
+        <!-- Copied HTML must not get access to the API, so no allow-same-origin. -->
+        <iframe
+          v-if="previewData?.data[activeTab]"
+          :key="`${item.id}-${activeTab}`"
+          ref="previewFrame"
+          :srcdoc="previewData.data[activeTab].html"
+          title="Preview"
+          class="w-full h-full border-none bg-white block"
+          sandbox="allow-scripts"
+        ></iframe>
       </div>
-    </div>
+    </template>
   </div>
 </template>
 
 <script setup>
-import { ref, watch, onMounted, onUnmounted, computed } from 'vue'
-import { PhMouseSimple, PhTextT, PhImage as PhImageIcon, PhFile as PhFileIcon, PhCube, PhCopy, PhTrash, PhArrowLeft, PhPencil } from '@phosphor-icons/vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { PhMouseSimple, PhCopy, PhTrash, PhArrowLeft, PhPencilSimple } from '@phosphor-icons/vue'
+import ItemEditor from './ItemEditor.vue'
+import SegmentedControl from './SegmentedControl.vue'
 import { api, isAbort, itemPath } from '../utils/api'
 import { formatBytes } from '../utils/format'
+import { FORMATS, changedFormats } from '../utils/formats'
 
-const EDITABLE_FORMATS = ['text', 'html']
+const TYPE_LABELS = { text: 'Text', image: 'Image', file: 'Files' }
 
 const props = defineProps({
   item: Object,
@@ -161,20 +120,52 @@ const previewData = ref(null)
 const previewLoading = ref(false)
 const activeTab = ref('')
 const error = ref(null)
-const isEditing = ref(false)
+/**
+ * The edit in progress: `{ id, formats, originals, drafts, removeOutdated }`.
+ * `formats` lists every format of the item, the drafts only the editable ones.
+ */
+const editor = ref(null)
+const isOpeningEditor = ref(false)
 const isSaving = ref(false)
-const editedText = ref('')
+const isConfirmingDelete = ref(false)
+const confirmButton = ref(null)
 const previewFrame = ref(null)
+/** Unsaved edits of items that are not shown at the moment, by id. */
+const unsaved = new Map()
 let previewRequest = null
 
-const isEditable = computed(() =>
-  !!previewData.value && EDITABLE_FORMATS.includes(activeTab.value)
-)
+const typeLabel = computed(() => TYPE_LABELS[props.item?.type] ?? 'Item')
+const formatDate = (date) => new Date(date).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
+
+const tabs = computed(() => (previewData.value?.formatsOrder ?? []).map(id => ({
+  value: id,
+  label: FORMATS[id]?.label ?? id,
+  title: editor.value && !(id in editor.value.drafts) ? 'This format can not be edited' : FORMATS[id]?.title,
+  disabled: !!editor.value && !(id in editor.value.drafts)
+})))
+const copyLabel = computed(() => FORMATS[activeTab.value]?.copyLabel)
+
+/** The format to edit. Rich text is edited through the plain text. */
+const editFormat = computed(() => {
+  if (!previewData.value) return null
+  if (FORMATS[activeTab.value]?.isEditable) return activeTab.value
+  const hasText = previewData.value.formatsOrder.includes('text')
+  return activeTab.value === 'rtf' && hasText ? 'text' : null
+})
+
+const setAsideEditor = () => {
+  if (editor.value && changedFormats(editor.value).length > 0) {
+    unsaved.set(editor.value.id, editor.value)
+    emit('toast', { title: 'Edit not saved yet', message: 'Open the item again to continue' })
+  }
+  editor.value = null
+}
 
 /** Aborting the previous request also stops the work in the API. */
 const fetchPreview = async (id) => {
   previewRequest?.abort()
-  isEditing.value = false
+  setAsideEditor()
+  isConfirmingDelete.value = false
   previewData.value = null
   activeTab.value = ''
   error.value = null
@@ -187,6 +178,12 @@ const fetchPreview = async (id) => {
     const data = await api(itemPath(id, 'preview'), { signal: request.signal })
     previewData.value = data
     activeTab.value = data.formatsOrder[0] ?? ''
+    if (unsaved.has(id)) {
+      const edit = unsaved.get(id)
+      activeTab.value = changedFormats(edit)[0]
+      editor.value = edit
+      unsaved.delete(id)
+    }
   } catch (err) {
     if (isAbort(err)) return
     console.error('Failed to load the preview:', err)
@@ -198,49 +195,70 @@ const fetchPreview = async (id) => {
 
 watch(() => props.item?.id, fetchPreview, { immediate: true })
 
-const copyTextWithToast = async (text) => {
+const copyText = async (text, title) => {
   try {
     await navigator.clipboard.writeText(text)
-    emit('toast', { title: 'Copied', message: 'Content copied to clipboard' })
+    emit('toast', { title })
   } catch (err) {
     emit('toast', { title: 'The content could not be copied', message: err.message, type: 'error' })
   }
 }
 
-/** Copy one format. Images are copied as a whole item. */
-const copyCurrentContent = () => {
-  const text = previewData.value?.data?.[activeTab.value]?.text
-  if (activeTab.value !== 'image' && text) {
-    copyTextWithToast(text)
-  } else {
-    emit('copy', props.item.id)
-  }
+const askDelete = async () => {
+  isConfirmingDelete.value = true
+  await nextTick()
+  confirmButton.value?.focus()
+}
+
+const confirmDelete = () => {
+  isConfirmingDelete.value = false
+  emit('delete', props.item.id)
 }
 
 /** The preview only contains the beginning of long items. */
 const startEdit = async () => {
-  if (!isEditable.value || isEditing.value) return
+  const format = editFormat.value
+  if (!format || editor.value || isOpeningEditor.value) return
   const { id } = props.item
-  const format = activeTab.value
+  isOpeningEditor.value = true
   try {
     const { formats } = await api(itemPath(id, 'data'))
-    const content = formats.find(({ pluginId }) => pluginId === format)?.data
-    if (id !== props.item?.id || format !== activeTab.value) return
-    if (typeof content !== 'string') throw new Error('This format can not be edited')
-    editedText.value = content
-    isEditing.value = true
+    if (id !== props.item?.id) return
+    const originals = Object.fromEntries(
+      formats
+        .filter(({ pluginId, data }) => FORMATS[pluginId]?.isEditable && typeof data === 'string')
+        // A text field changes the line breaks, which is not an edit.
+        .map(({ pluginId, data }) => [pluginId, data.replace(/\r\n?/g, '\n')])
+    )
+    if (!(format in originals)) throw new Error('This format can not be edited')
+    isConfirmingDelete.value = false
+    activeTab.value = format
+    editor.value = {
+      id,
+      formats: formats.map(({ pluginId }) => pluginId),
+      originals,
+      drafts: { ...originals },
+      removeOutdated: true
+    }
   } catch (err) {
     emit('toast', { title: 'The item could not be opened', message: err.message, type: 'error' })
+  } finally {
+    isOpeningEditor.value = false
   }
 }
 
-const saveEdit = async () => {
+const saveEdit = async ({ formats, keepOriginal }) => {
+  const { id } = editor.value
   isSaving.value = true
   try {
-    const formats = { [activeTab.value]: editedText.value }
-    const edited = await api(itemPath(props.item.id), { method: 'PATCH', json: { formats } })
-    isEditing.value = false
-    emit('toast', { title: 'Saved', message: 'The item was changed' })
+    const edited = await api(itemPath(id), { method: 'PATCH', json: { formats, keepOriginal } })
+    unsaved.delete(id)
+    emit('toast', keepOriginal
+      ? { title: 'Saved as a new item', message: 'The original was not changed' }
+      : { title: 'Saved' })
+    // Another item may have been opened in the meantime.
+    if (props.item?.id !== id) return
+    editor.value = null
     emit('edited', edited)
   } catch (err) {
     console.error('Failed to save the edit:', err)
@@ -253,7 +271,7 @@ const saveEdit = async () => {
 const handleMessage = (event) => {
   if (!previewFrame.value || event.source !== previewFrame.value.contentWindow) return
   const { type, text, toast } = event.data ?? {}
-  if (type === 'copy') copyTextWithToast(String(text))
+  if (type === 'copy') copyText(String(text), 'Copied')
   // Copying shows its own message.
   if (type === 'toast' && toast?.type !== 'success') {
     emit('toast', { title: String(toast?.message ?? toast), type: toast?.type })
@@ -261,30 +279,28 @@ const handleMessage = (event) => {
   if (type === 'edit') startEdit()
 }
 
-onMounted(() => window.addEventListener('message', handleMessage))
+/** The browser asks before it closes the page with unsaved edits. */
+const handleUnload = (event) => {
+  const isDirty = editor.value && changedFormats(editor.value).length > 0
+  if (isDirty || unsaved.size > 0) event.preventDefault()
+}
+
+onMounted(() => {
+  window.addEventListener('message', handleMessage)
+  window.addEventListener('beforeunload', handleUnload)
+})
 
 onUnmounted(() => {
   window.removeEventListener('message', handleMessage)
+  window.removeEventListener('beforeunload', handleUnload)
   previewRequest?.abort()
 })
 </script>
 
 <style scoped>
-.btn-icon {
-  @apply p-2 rounded-lg transition-all flex items-center justify-center shadow-sm;
-}
-
-.btn-icon:hover {
-  transform: translateY(-1px);
-}
-
-.btn-icon:active {
-  transform: translateY(0);
-}
-
 .spinner {
   border: 2px solid rgba(0, 0, 0, 0.1);
-  border-left-color: #3b82f6;
+  border-left-color: #80736b;
   border-radius: 50%;
   animation: spin 1s linear infinite;
 }

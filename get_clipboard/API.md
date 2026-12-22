@@ -54,10 +54,12 @@ The API only listens on `127.0.0.1`. Requests from other websites are rejected w
 |-----------|-------------|
 | `query` | Words that must all occur, in any order and case. Also `@link`, `@email`, `@color`, `@path`, `@image`, `@file`, `@html`, or `@[regex]` |
 | `offset`, `count` | Page of the results |
-| `formats` | Comma-separated: `text`, `image`, `file`, `html`, `rtf` |
-| `sort` | `date` (default), `copies`, `type` or `relevance` |
+| `formats` | Comma-separated: `text`, `image`, `file`, `html`, `rtf`, `other` |
+| `sort` | `date` (default), `copies`, `size`, `type` or `relevance` |
 | `order` | `desc` (default) or `asc` |
 | `added_from`, `added_to` | Only items first copied between these local days, inclusive (`YYYY-MM-DD`) |
+| `added_hours` | Only items first copied in these local hours, `0` to `23`: `9-17` is 09:00 to 17:59, `22-2` continues after midnight |
+| `added_weekdays` | Only items first copied on these days of the week, from `1` for Monday to `7` for Sunday: `1-5` |
 | `compact` | `true` returns thumbnails and text excerpts instead of full contents. Recommended for lists |
 | `ids` | `/items` only: comma-separated selectors to return. The filters above are ignored |
 
@@ -151,8 +153,10 @@ These requests and `PUT /item/:selector` move the item to the top, count a use a
 ```bash
 curl -X PATCH {{URL}}/item/0 \
   -H "Content-Type: application/json" \
-  -d '{"formats": {"text": "New text"}}'
+  -d '{"formats": {"text": "New text", "html": null}}'
 ```
+
+`null` removes a format. Formats that are not mentioned keep their old contents, and most apps prefer HTML or RTF over plain text when pasting. With `"keepOriginal": true` the edited version becomes a new item and the original stays.
 
 ## Delete
 
@@ -190,6 +194,7 @@ curl -X POST {{URL}}/save \
 | `totalItems`, `totalCopies`, `totalSize` | Items, copies including repeated ones, and bytes |
 | `typeCounts` | Items per type. `html` overlaps with the others |
 | `history` | New items per day from the first day to today, without gaps: `{date, text, image, file, other, total}` |
+| `activity` | New items per hour, for hours that have any: `[day, hour, text, image, file, other]`, where `day` is a position in `history` |
 | `activeDays`, `averagePerDay`, `busiestDay` | `busiestDay` is an entry of `history` |
 | `currentStreak`, `longestStreak` | Consecutive days with new items |
 | `byHour`, `byWeekday` | 24 counts, and 7 counts starting on Monday |

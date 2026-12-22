@@ -190,9 +190,8 @@ export function useClipboard() {
     }
   }
 
-  const deleteItem = (id) => {
-    if (confirm('Permanently delete this item?')) deleteItems([id])
-  }
+  /** The button for this already asks for confirmation. */
+  const deleteItem = (id) => deleteItems([id])
 
   const deleteSelected = () => {
     const ids = [...selectedIds.value]

@@ -17,6 +17,8 @@ const props = defineProps({
     }
 });
 
+defineEmits(["edit"]);
+
 const displayShortcuts = computed(() => {
     return props.keyboardState.itemShortcuts || [];
 });
@@ -29,9 +31,14 @@ const showDefaultHint = computed(() => {
 <template>
     <div class="preview-footer" :class="{ 'inline-footer': isInline }">
         <template v-if="showDefaultHint">
-            <div v-if="isEditable" class="shortcut-group hint">
-                <span class="shortcut-label">Double-click to edit</span>
-            </div>
+            <button
+                v-if="isEditable"
+                class="edit-button"
+                title="Edit the text (or double-click it)"
+                @click="$emit('edit')"
+            >
+                Edit
+            </button>
             <div class="shortcut-group">
                 <span class="shortcut-label">{{ ITEM_SHORTCUTS.paste.label }}</span>
                 <span class="shortcut-key">{{ formatShortcut(ITEM_SHORTCUTS.paste) }}</span>
@@ -80,8 +87,18 @@ const showDefaultHint = computed(() => {
     gap: 4px;
 }
 
-.shortcut-group.hint {
-    opacity: 0.7;
+.edit-button {
+    padding: 2px 8px;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+}
+
+.edit-button:hover {
+    background: rgba(127, 127, 127, 0.2);
 }
 
 .shortcut-label {

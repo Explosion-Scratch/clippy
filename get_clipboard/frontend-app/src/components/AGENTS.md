@@ -14,8 +14,11 @@ You are a Vue 3 component specialist working on the dashboard's UI.
 | `TopBar.vue` | Header with search, refresh, settings |
 | `Sidebar.vue` | Navigation and filters |
 | `ItemList.vue` | Scrollable item list |
-| `ItemDetail.vue` | Selected item preview |
-| `StatsModal.vue` | Usage statistics overlay |
+| `ItemDetail.vue` | Selected item: preview, format tabs, copy, edit, delete |
+| `ItemEditor.vue` | Editor for the text and HTML of an item |
+| `StatsModal.vue` | Statistics; selections in its charts filter each other and the item list |
+| `BrushChart.vue` | Bar chart in which a range can be selected |
+| `SegmentedControl.vue` | Tabs, filters and other sets of options |
 | `SettingsModal.vue` | Preferences modal |
 | `ImportModal.vue` | JSON import dialog |
 | `ToastContainer.vue` | Notification display |

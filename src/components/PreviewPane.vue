@@ -19,11 +19,13 @@ const emit = defineEmits(["refresh"]);
 
 const { isSlow, loadingText, error: loadError, load, cancel } = usePreviewLoader();
 
-/** The preview on screen: `{ id, html, text, isEditable }`. */
+/** The preview on screen: `{ id, html, text, isEditable, richFormats }`. */
 const preview = ref(null);
 const isEditing = ref(false);
 const isSaving = ref(false);
 const editedText = ref("");
+const originalText = ref("");
+const isDiscarding = ref(false);
 const saveError = ref(null);
 const frameRef = ref(null);
 const editTextareaRef = ref(null);
@@ -35,6 +37,13 @@ const canEdit = computed(
 const showsPlainText = computed(
     () => props.keyboardState.currentlyPressed.includes("Alt") && !!preview.value?.text,
 );
+
+const isChanged = computed(() => editedText.value !== originalText.value);
+const editStatus = computed(() => {
+    if (isDiscarding.value) return "Discard your changes?";
+    const size = `${editedText.value.length.toLocaleString()} characters`;
+    return preview.value?.richFormats.length ? `${size} · saves as plain text` : size;
+});
 
 /** Add the accent color of the app to the document of a preview. */
 function styleFrame(html) {
@@ -63,6 +72,7 @@ async function loadPreview(id) {
         html: styleFrame(formats.find((format) => format.html)?.html ?? ""),
         text: plainText ?? formats.find((format) => format.text)?.text ?? "",
         isEditable: result.kind !== "file" && result.kind !== "image" && !!plainText,
+        richFormats: result.formatsOrder.filter((format) => ["html", "rtf"].includes(format)),
     };
 }
 
@@ -86,10 +96,30 @@ async function startEdit() {
         .catch(() => null);
     if (text === null || id !== props.itemId) return;
     saveError.value = null;
-    editedText.value = text;
+    // A text field changes the line breaks, which is not an edit.
+    originalText.value = text.replace(/\r\n?/g, "\n");
+    editedText.value = originalText.value;
+    isDiscarding.value = false;
     await setEditing(true);
     await nextTick();
     editTextareaRef.value?.focus();
+    editTextareaRef.value?.setSelectionRange(0, 0);
+}
+
+/** Changes are only discarded after asking. */
+function requestCancel() {
+    if (isChanged.value && !isDiscarding.value) isDiscarding.value = true;
+    else cancelEdit();
+}
+
+function keepEditing() {
+    isDiscarding.value = false;
+    editTextareaRef.value?.focus();
+}
+
+function insertTab() {
+    // Deprecated, but the only way to insert text that can be undone.
+    document.execCommand("insertText", false, "\t");
 }
 
 function cancelEdit() {
@@ -99,14 +129,15 @@ function cancelEdit() {
 }
 
 async function saveEdit() {
-    if (isSaving.value) return;
+    if (isSaving.value || !isChanged.value) return;
     isSaving.value = true;
     saveError.value = null;
     try {
-        const edited = await invoke("edit_item", {
-            id: props.itemId,
-            formats: { text: editedText.value },
-        });
+        // The formatted versions still have the old text, and most apps would
+        // paste them instead of the edited one.
+        const formats = { text: editedText.value };
+        preview.value.richFormats.forEach((format) => (formats[format] = null));
+        const edited = await invoke("edit_item", { id: props.itemId, formats });
         await setEditing(false);
         emit("refresh", edited.id);
     } catch (e) {
@@ -152,14 +183,27 @@ defineExpose({ cancelEdit });
                 v-model="editedText"
                 class="edit-textarea"
                 :disabled="isSaving"
-                @keydown.escape.stop="cancelEdit"
+                spellcheck="false"
+                @input="isDiscarding = false"
+                @keydown.escape.stop="requestCancel"
+                @keydown.tab.exact.prevent="insertTab"
                 @keydown.meta.enter.stop.prevent="saveEdit"
+                @keydown.meta.s.stop.prevent="saveEdit"
             ></textarea>
             <div class="edit-actions">
-                <button class="cancel-btn" :disabled="isSaving" @click="cancelEdit">Cancel</button>
-                <button class="save-btn" :disabled="isSaving" @click="saveEdit">
-                    {{ isSaving ? "Saving..." : "Save" }}
-                </button>
+                <span class="edit-status">{{ editStatus }}</span>
+                <template v-if="isDiscarding">
+                    <button class="cancel-btn" @click="keepEditing">Keep editing</button>
+                    <button class="discard-btn" @click="cancelEdit">Discard</button>
+                </template>
+                <template v-else>
+                    <button class="cancel-btn" :disabled="isSaving" @click="requestCancel">
+                        Cancel
+                    </button>
+                    <button class="save-btn" :disabled="isSaving || !isChanged" @click="saveEdit">
+                        {{ isSaving ? "Saving…" : "Save ⌘S" }}
+                    </button>
+                </template>
             </div>
         </div>
         <div v-else-if="loadError" class="error-state">{{ loadError }}</div>
@@ -189,6 +233,7 @@ defineExpose({ cancelEdit });
             :keyboard-state="keyboardState"
             :is-editable="canEdit"
             :is-inline="isInline"
+            @edit="startEdit"
         />
     </div>
 </template>
@@ -310,12 +355,20 @@ defineExpose({ cancelEdit });
 
 .edit-actions {
     display: flex;
-    justify-content: flex-end;
+    align-items: center;
     gap: 6px;
     padding: 6px 0;
 }
 
+.edit-status {
+    margin-right: auto;
+    padding-left: 4px;
+    font-size: 0.7em;
+    color: var(--text-secondary, #6b7280);
+}
+
 .cancel-btn,
+.discard-btn,
 .save-btn {
     padding: 4px 10px;
     border: none;
@@ -338,6 +391,11 @@ defineExpose({ cancelEdit });
 .save-btn {
     background: var(--accent, #3b82f6);
     color: var(--accent-text, #ffffff);
+}
+
+.discard-btn {
+    background: var(--error-color, #ef4444);
+    color: #ffffff;
 }
 
 .placeholder-shell {

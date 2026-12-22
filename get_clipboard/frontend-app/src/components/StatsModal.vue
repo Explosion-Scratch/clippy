@@ -1,92 +1,91 @@
 <template>
   <div class="fixed inset-0 bg-black/20 z-50 flex items-center justify-center backdrop-blur-sm" @click.self="$emit('close')">
-    <div class="bg-white rounded-xl shadow-2xl w-[960px] max-w-[95vw] max-h-[90vh] overflow-hidden flex flex-col">
-      <div class="p-5 border-b border-gray-100 flex justify-between items-center">
-        <h3 class="font-semibold text-lg flex items-center gap-2">
-          <PhChartLineUp :size="24" class="text-blue-600" />
-          Statistics
-          <span v-if="stats?.history.length" class="text-xs font-normal text-gray-400">
-            since {{ formatDay(stats.history[0].date) }}
-          </span>
-        </h3>
-        <button @click="$emit('close')" class="text-gray-400 hover:text-gray-600 p-1 rounded-lg hover:bg-gray-100 transition-colors">
-          <PhX :size="20" />
+    <div class="bg-white rounded-xl shadow-2xl w-[920px] max-w-[95vw] h-[90vh] overflow-hidden flex flex-col">
+      <div class="px-6 pt-5 pb-3 flex items-start justify-between">
+        <div>
+          <h3 class="font-semibold text-gray-900">Statistics</h3>
+          <p class="text-xs text-gray-500 mt-0.5">Click or drag across a chart to see what you copied then. Selections combine.</p>
+        </div>
+        <button @click="$emit('close')" title="Close" class="text-gray-400 hover:text-gray-600 p-1 -mr-1 rounded-lg hover:bg-gray-100">
+          <PhX :size="18" />
         </button>
       </div>
 
-      <div v-if="!stats" class="flex justify-center py-10"><div class="spinner w-8 h-8" /></div>
+      <div v-if="!stats" class="flex justify-center py-10"><div class="spinner w-6 h-6" /></div>
 
-      <div v-else class="p-6 overflow-y-auto scrollbar-thin space-y-6">
-        <div class="grid grid-cols-2 md:grid-cols-4 gap-3">
-          <div v-for="card in cards" :key="card.label" class="p-3 rounded-xl border border-gray-200">
-            <div class="text-xl font-bold text-gray-900 tabular-nums">{{ card.value }}</div>
-            <div class="text-xs text-gray-500">{{ card.label }}</div>
-            <div v-if="card.detail" class="text-[10px] text-gray-400">{{ card.detail }}</div>
-          </div>
+      <div v-else class="px-6 pb-6 overflow-y-auto scrollbar-thin flex-1">
+        <div class="flex items-center justify-between gap-3 flex-wrap mb-4">
+          <SegmentedControl label="Type" :options="kindOptions" :value="kind" @select="kind = $event" />
+          <SegmentedControl label="Period" :options="RANGES" :value="zoom ? null : range" @select="setRange" />
         </div>
 
-        <section class="panel">
-          <div class="flex items-center gap-4 flex-wrap mb-4">
-            <h4 class="title mr-auto">New items</h4>
-            <div v-for="group in switches" :key="group.name" class="flex gap-1">
-              <button
-                v-for="option in group.options"
-                :key="option.value"
-                class="px-2 py-1 text-xs rounded-md border"
-                :class="group.value === option.value
-                  ? 'bg-stone-500/10 text-black border-stone-500'
-                  : 'bg-gray-100 text-gray-600 hover:bg-gray-200 border-transparent'"
-                @click="group.select(option.value)"
-              >
-                {{ option.label }}
-              </button>
-            </div>
+        <dl class="flex flex-wrap gap-x-8 gap-y-2 mb-3">
+          <div v-for="figure in figures" :key="figure.label" :title="figure.title">
+            <dd class="text-lg font-semibold text-gray-900 tabular-nums leading-tight">{{ figure.value }}</dd>
+            <dt class="text-xs text-gray-500">{{ figure.label }}</dt>
           </div>
-          <div class="h-64"><canvas ref="historyCanvas" /></div>
-          <p class="mt-3 text-xs text-gray-400 text-center">
-            {{ rangeTotal.toLocaleString() }} new items in this period. Click a bar to list them.
-          </p>
-        </section>
+        </dl>
 
-        <section v-if="period" class="panel">
-          <div class="flex justify-between items-center mb-2">
-            <h4 class="title">{{ period.title }} · {{ period.total.toLocaleString() }} items</h4>
-            <button @click="closePeriod" class="text-xs text-blue-500 hover:underline">Close</button>
-          </div>
-          <div class="max-h-80 overflow-y-auto scrollbar-thin">
-            <button v-for="item in periodItems" :key="item.id" class="row" @click="openItem(item)">
-              <component :is="icons[item.type] ?? PhCube" :size="16" class="text-gray-400 flex-shrink-0" />
-              <span class="flex-1 truncate font-mono text-left">{{ item.summary || item.type }}</span>
-              <span class="text-gray-400 tabular-nums">{{ formatBytes(item.size) }}</span>
-            </button>
-            <div v-if="loadingPeriod" class="flex justify-center py-3"><div class="spinner w-5 h-5" /></div>
-            <button
-              v-else-if="periodItems.length < period.total && !periodEnded"
-              class="w-full py-2 text-xs text-blue-500 hover:underline"
-              @click="loadPeriodItems"
-            >
-              Show more
-            </button>
-          </div>
-        </section>
+        <BrushChart
+          title="Over time"
+          height="h-32"
+          :values="bars.map(bar => bar.total)"
+          :names="bars.map(bar => formatDays(bar.from, bar.to))"
+          :ticks="dayTicks"
+          :selection="barSelection"
+          :selection-label="selectedDays && formatDays(selectedDays.from, selectedDays.to)"
+          @select="selectBars"
+        >
+          <button v-if="selectedDays" class="link" title="Show only the selected days in this chart" @click="zoomIn">Zoom in</button>
+          <button v-if="zoom" class="link" @click="setRange(range)">Zoom out</button>
+          <SegmentedControl label="One bar per" :options="GROUPINGS" :value="grouping" @select="grouping = $event" />
+        </BrushChart>
 
-        <div class="grid md:grid-cols-2 gap-6">
-          <section class="panel">
-            <h4 class="title mb-3">Time of day</h4>
-            <div class="h-40"><canvas ref="hourCanvas" /></div>
-          </section>
-          <section class="panel">
-            <h4 class="title mb-3">Day of the week</h4>
-            <div class="h-40"><canvas ref="weekdayCanvas" /></div>
-          </section>
-          <section v-for="list in lists" :key="list.title" class="panel min-w-0">
-            <h4 class="title mb-2">{{ list.title }}</h4>
-            <button v-for="item in list.items" :key="item.id" class="row" @click="openItem(item)">
-              <component :is="icons[item.type] ?? PhCube" :size="16" class="text-gray-400 flex-shrink-0" />
-              <span class="flex-1 truncate font-mono text-left">{{ item.summary || item.type }}</span>
-              <span class="text-gray-400 tabular-nums">{{ list.value(item) }}</span>
-            </button>
-          </section>
+        <div class="grid md:grid-cols-2 gap-x-8 mt-3">
+          <BrushChart
+            title="Time of day"
+            :values="counts.byHour"
+            :names="HOUR_NAMES"
+            :ticks="HOUR_TICKS"
+            :selection="hours"
+            :selection-label="hours && `${pad(hours[0])}:00 – ${pad(hours[1])}:59`"
+            @select="hours = $event"
+          />
+          <BrushChart
+            title="Day of the week"
+            :values="counts.byWeekday"
+            :names="WEEKDAYS"
+            :ticks="WEEKDAY_TICKS"
+            :selection="weekdays"
+            :selection-label="weekdays && [...new Set(weekdays)].map(day => WEEKDAYS[day]).join(' – ')"
+            @select="weekdays = $event"
+          />
+        </div>
+
+        <div class="flex items-center gap-3 mt-4 pb-2 border-b border-gray-100">
+          <h4 class="text-xs font-medium text-gray-700 tabular-nums">{{ plural(counts.total, 'item') }}</h4>
+          <button v-if="isFiltered" class="link" @click="clearAll">Clear filters</button>
+          <SegmentedControl class="ml-auto" label="Sort" :options="SORTS" :value="sort" @select="sort = $event" />
+        </div>
+        <p v-if="listError" class="py-6 text-center text-xs text-red-600">The items could not be loaded: {{ listError }}</p>
+        <p v-else-if="counts.total === 0" class="py-6 text-center text-xs text-gray-400">Nothing was copied here</p>
+        <div v-else :class="{ 'opacity-50': loading }" class="transition-opacity">
+          <button v-for="item in items" :key="item.id" class="row" title="Open this item" @click="openItem(item)">
+            <component :is="ICONS[item.type] ?? PhCube" :size="15" class="text-gray-400 flex-shrink-0" />
+            <span class="flex-1 truncate text-left">{{ item.summary || item.type }}</span>
+            <span v-if="sort !== 'date'" class="tabular-nums text-gray-700">
+              {{ sort === 'copies' ? `${(item.copyCount ?? 1).toLocaleString()}×` : formatBytes(item.size) }}
+            </span>
+            <span class="tabular-nums text-gray-400 w-36 text-right">{{ formatTime(item.firstDate ?? item.date) }}</span>
+          </button>
+          <button
+            v-if="items.length > 0 && items.length < counts.total && !hasEnded"
+            class="link w-full py-3"
+            :disabled="loading"
+            @click="loadItems(items.length)"
+          >
+            Show more
+          </button>
         </div>
       </div>
     </div>
@@ -94,266 +93,305 @@
 </template>
 
 <script setup>
-import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
-import { PhChartLineUp, PhX, PhTextT, PhImage, PhFile, PhCube } from '@phosphor-icons/vue'
-import { Chart, BarController, BarElement, CategoryScale, Legend, LinearScale, Tooltip } from 'chart.js'
+import { computed, onUnmounted, ref, watch } from 'vue'
+import { PhX, PhTextT, PhImage, PhFile, PhCube } from '@phosphor-icons/vue'
+import BrushChart from './BrushChart.vue'
+import SegmentedControl from './SegmentedControl.vue'
 import { api, isAbort } from '../utils/api'
 import { formatBytes } from '../utils/format'
 
-Chart.register(BarController, BarElement, CategoryScale, Legend, LinearScale, Tooltip)
+const PAGE_SIZE = 50
+/** Wait for a pause while a selection is dragged. */
+const LOAD_DELAY_MS = 150
+const DAY_TICKS = 6
 
-const PERIOD_PAGE = 100
-const LIST_LENGTH = 8
+/** In the order of the counts in `stats.activity`. */
 const KINDS = [
-  { id: 'text', label: 'Text', color: '#3b82f6' },
-  { id: 'image', label: 'Images', color: '#10b981' },
-  { id: 'file', label: 'Files', color: '#a855f7' },
-  { id: 'other', label: 'Other', color: '#f59e0b' }
+  { value: 'text', label: 'Text' },
+  { value: 'image', label: 'Images' },
+  { value: 'file', label: 'Files' },
+  { value: 'other', label: 'Other' }
 ]
 const RANGES = [
   { value: 30, label: '30 days' },
   { value: 90, label: '90 days' },
-  { value: 365, label: '1 year' },
+  { value: 365, label: 'Year' },
   { value: Infinity, label: 'All' }
 ]
 const GROUPINGS = [
-  { value: 'day', label: 'Day' },
-  { value: 'week', label: 'Week' },
-  { value: 'month', label: 'Month' }
+  { value: 'day', label: 'Day', title: 'One bar per day' },
+  { value: 'week', label: 'Week', title: 'One bar per week' },
+  { value: 'month', label: 'Month', title: 'One bar per month' }
 ]
+const SORTS = [
+  { value: 'date', label: 'Newest' },
+  { value: 'copies', label: 'Most copied' },
+  { value: 'size', label: 'Largest' }
+]
+const ICONS = { text: PhTextT, image: PhImage, file: PhFile }
 const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
-const icons = { text: PhTextT, image: PhImage, file: PhFile }
+const WEEKDAY_TICKS = WEEKDAYS.map((label, index) => ({ index, label }))
+
+const pad = (hour) => String(hour).padStart(2, '0')
+const HOUR_NAMES = Array.from({ length: 24 }, (_, hour) => `${pad(hour)}:00 – ${pad(hour)}:59`)
+const HOUR_TICKS = [0, 6, 12, 18, 23].map(index => ({ index, label: pad(index) }))
 
 const props = defineProps({ stats: Object })
 const emit = defineEmits(['close', 'load-item'])
 
-const historyCanvas = ref(null)
-const hourCanvas = ref(null)
-const weekdayCanvas = ref(null)
 const range = ref(Infinity)
-/** Null follows the length of the range. */
-const chosenGrouping = ref(null)
-const period = ref(null)
-const periodItems = ref([])
-const periodEnded = ref(false)
-const loadingPeriod = ref(false)
-const charts = shallowRef([])
-let periodRequest = null
+const grouping = ref('day')
+const kind = ref('all')
+const sort = ref('date')
+/** Days are kept as `{ from, to }` dates, so they survive other groupings. */
+const zoom = ref(null)
+const selectedDays = ref(null)
+const hours = ref(null)
+const weekdays = ref(null)
+
+const items = ref([])
+const loading = ref(false)
+const hasEnded = ref(false)
+const listError = ref(null)
+let request = null
+let loadTimer = null
 
 // Noon, so the date does not depend on daylight saving time.
 const toDate = (day) => new Date(`${day}T12:00:00`)
-const formatDay = (day) => toDate(day).toLocaleDateString(undefined, { dateStyle: 'medium' })
+const dayFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' })
+const timeFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' })
+const formatDays = (from, to) => dayFormat.formatRange(toDate(from), toDate(to))
+const formatTime = (date) => timeFormat.format(new Date(date))
+const plural = (count, unit) => `${count.toLocaleString()} ${unit}${count === 1 ? '' : 's'}`
 
-const days = computed(() => props.stats.history.slice(-range.value))
-const rangeTotal = computed(() => days.value.reduce((sum, day) => sum + day.total, 0))
-const grouping = computed(() => {
-  if (chosenGrouping.value) return chosenGrouping.value
-  if (days.value.length <= 92) return 'day'
-  return days.value.length <= 731 ? 'week' : 'month'
+const history = computed(() => props.stats?.history ?? [])
+const dayWeekdays = computed(() => history.value.map(({ date }) => (toDate(date).getDay() + 6) % 7))
+
+const isWithin = (value, span) => !span || (value >= span[0] && value <= span[1])
+
+/** Positions in `history` of the first and last of these days. */
+const toSpan = ({ from, to }) => {
+  const first = history.value.findIndex(({ date }) => date >= from)
+  return [
+    first === -1 ? history.value.length : first,
+    history.value.findLastIndex(({ date }) => date <= to)
+  ]
+}
+
+/** The days that the chart shows. */
+const shownSpan = computed(() => {
+  if (zoom.value) return toSpan(zoom.value)
+  const { length } = history.value
+  return [Math.max(length - range.value, 0), length - 1]
+})
+const daySpan = computed(() => selectedDays.value ? toSpan(selectedDays.value) : shownSpan.value)
+
+/** Every chart counts what the selections in the other charts leave. */
+const counts = computed(() => {
+  const result = {
+    total: 0,
+    byDay: history.value.map(() => 0),
+    byHour: Array(24).fill(0),
+    byWeekday: Array(7).fill(0),
+    byKind: KINDS.map(() => 0)
+  }
+  const kindIndex = KINDS.findIndex(({ value }) => value === kind.value)
+  for (const [day, hour, ...kinds] of props.stats?.activity ?? []) {
+    const weekday = dayWeekdays.value[day]
+    const isDay = isWithin(day, daySpan.value)
+    const isHour = isWithin(hour, hours.value)
+    const isWeekday = isWithin(weekday, weekdays.value)
+    const count = kindIndex === -1 ? kinds.reduce((sum, n) => sum + n, 0) : kinds[kindIndex]
+    if (isHour && isWeekday) result.byDay[day] += count
+    if (isDay && isWeekday) result.byHour[hour] += count
+    if (isDay && isHour) result.byWeekday[weekday] += count
+    if (isDay && isHour && isWeekday) {
+      result.total += count
+      kinds.forEach((n, index) => { result.byKind[index] += n })
+    }
+  }
+  return result
 })
 
+const kindOptions = computed(() => [
+  { value: 'all', label: 'All types' },
+  ...KINDS.map((option, index) => ({ ...option, detail: counts.value.byKind[index].toLocaleString() }))
+])
+
 /** Key of the bar that a day belongs to. Weeks start on Monday. */
-const barKey = (day) => {
-  if (grouping.value === 'day') return day
-  if (grouping.value === 'month') return day.slice(0, 7)
-  const monday = toDate(day)
-  monday.setDate(monday.getDate() - (monday.getDay() + 6) % 7)
+const barKey = (index) => {
+  const { date } = history.value[index]
+  if (grouping.value === 'day') return date
+  if (grouping.value === 'month') return date.slice(0, 7)
+  const monday = toDate(date)
+  monday.setDate(monday.getDate() - dayWeekdays.value[index])
   return monday.toLocaleDateString('sv')
 }
 
-const barTitle = (from, to) => {
-  if (from === to) return formatDay(from)
-  if (grouping.value === 'month') {
-    return toDate(from).toLocaleDateString(undefined, { month: 'long', year: 'numeric' })
+const bars = computed(() => {
+  const result = []
+  let lastKey = null
+  const [first, last] = shownSpan.value
+  for (let index = first; index <= last; index++) {
+    const key = barKey(index)
+    const { date } = history.value[index]
+    if (key !== lastKey) result.push({ from: date, to: date, total: 0 })
+    lastKey = key
+    const bar = result[result.length - 1]
+    bar.to = date
+    bar.total += counts.value.byDay[index]
   }
-  return `${formatDay(from)} – ${formatDay(to)}`
+  return result
+})
+
+const barSelection = computed(() => {
+  if (!selectedDays.value) return null
+  const { from, to } = selectedDays.value
+  const first = bars.value.findIndex(bar => bar.to >= from)
+  const last = bars.value.findLastIndex(bar => bar.from <= to)
+  return first === -1 || last < first ? null : [first, last]
+})
+
+const dayTicks = computed(() => {
+  const { length } = bars.value
+  const [first, last] = shownSpan.value
+  const options = last - first > 300 ? { month: 'short', year: 'numeric' } : { month: 'short', day: 'numeric' }
+  const amount = Math.min(length, DAY_TICKS)
+  return Array.from({ length: amount }, (_, tick) => {
+    const index = Math.floor((tick + 0.5) / amount * length)
+    return { index, label: toDate(bars.value[index].from).toLocaleDateString(undefined, options) }
+  })
+})
+
+const selectBars = (selection) => {
+  selectedDays.value = selection && {
+    from: bars.value[selection[0]].from,
+    to: bars.value[selection[1]].to
+  }
 }
 
-const bars = computed(() => {
-  const groups = new Map()
-  for (const day of days.value) {
-    const key = barKey(day.date)
-    if (!groups.has(key)) groups.set(key, { from: day.date, total: 0, text: 0, image: 0, file: 0, other: 0 })
-    const bar = groups.get(key)
-    bar.to = day.date
-    bar.total += day.total
-    KINDS.forEach(({ id }) => { bar[id] += day[id] })
-  }
-  return [...groups.values()].map(bar => ({ ...bar, title: barTitle(bar.from, bar.to) }))
-})
+const setRange = (value) => {
+  range.value = value
+  zoom.value = null
+  selectedDays.value = null
+}
 
-const plural = (count, unit) => `${count.toLocaleString()} ${unit}${count === 1 ? '' : 's'}`
+const zoomIn = () => {
+  zoom.value = selectedDays.value
+  selectedDays.value = null
+}
 
-const cards = computed(() => {
+const isFiltered = computed(() =>
+  !!(selectedDays.value || zoom.value || hours.value || weekdays.value) ||
+  kind.value !== 'all' || range.value !== Infinity
+)
+
+const clearAll = () => {
+  setRange(Infinity)
+  hours.value = null
+  weekdays.value = null
+  kind.value = 'all'
+}
+
+const figures = computed(() => {
   const { stats } = props
-  return [
-    { label: 'Items', value: stats.totalItems.toLocaleString() },
-    { label: 'Times copied', value: stats.totalCopies.toLocaleString() },
-    { label: 'Size', value: formatBytes(stats.totalSize) },
-    { label: 'New items per day', value: stats.averagePerDay.toFixed(1) },
+  const [first, last] = daySpan.value
+  let days = 0
+  let activeDays = 0
+  let busiest = null
+  for (let index = first; index <= last; index++) {
+    if (!isWithin(dayWeekdays.value[index], weekdays.value)) continue
+    const count = counts.value.byDay[index]
+    days++
+    if (count > 0) activeDays++
+    if (count > (busiest?.count ?? 0)) busiest = { count, date: history.value[index].date }
+  }
+  const result = [
+    { label: 'Items', value: counts.value.total.toLocaleString() },
+    { label: 'Per day', value: (counts.value.total / Math.max(days, 1)).toFixed(1) },
+    { label: `of ${plural(days, 'day')} active`, value: activeDays.toLocaleString() },
     {
-      label: 'Busiest day',
-      value: (stats.busiestDay?.total ?? 0).toLocaleString(),
-      detail: stats.busiestDay && formatDay(stats.busiestDay.date)
-    },
-    { label: 'Active days', value: stats.activeDays.toLocaleString(), detail: `of ${plural(stats.history.length, 'day')}` },
-    { label: 'Current streak', value: plural(stats.currentStreak, 'day') },
-    { label: 'Longest streak', value: plural(stats.longestStreak, 'day') }
+      label: busiest ? `on ${formatDays(busiest.date, busiest.date)}` : 'Busiest day',
+      value: (busiest?.count ?? 0).toLocaleString(),
+      title: 'Busiest day'
+    }
   ]
+  // These are only known for the whole history.
+  if (!isFiltered.value) {
+    result.push(
+      { label: 'Times copied', value: stats.totalCopies.toLocaleString() },
+      { label: 'Stored', value: formatBytes(stats.totalSize) },
+      {
+        label: `Day streak, best ${stats.longestStreak.toLocaleString()}`,
+        value: stats.currentStreak.toLocaleString(),
+        title: 'Consecutive days with new items'
+      }
+    )
+  }
+  return result
 })
 
-const lists = computed(() => [
-  {
-    title: 'Copied most often',
-    items: props.stats.topCopied.slice(0, LIST_LENGTH),
-    value: item => `${item.copyCount.toLocaleString()}×`
-  },
-  {
-    title: 'Largest',
-    items: props.stats.largest.slice(0, LIST_LENGTH),
-    value: item => formatBytes(item.size)
+const listParams = computed(() => {
+  const params = { sort: sort.value, count: PAGE_SIZE, compact: true }
+  const days = selectedDays.value ?? zoom.value
+  if (days) {
+    params.added_from = days.from
+    params.added_to = days.to
+  } else if (range.value !== Infinity && history.value.length > 0) {
+    params.added_from = history.value[shownSpan.value[0]].date
   }
-])
+  if (hours.value) params.added_hours = hours.value.join('-')
+  if (weekdays.value) params.added_weekdays = weekdays.value.map(day => day + 1).join('-')
+  if (kind.value !== 'all') params.formats = kind.value
+  return params
+})
 
-const switches = computed(() => [
-  {
-    name: 'range',
-    options: RANGES,
-    value: range.value,
-    select: (value) => {
-      range.value = value
-      chosenGrouping.value = null
-    }
-  },
-  {
-    name: 'grouping',
-    options: GROUPINGS,
-    value: grouping.value,
-    select: (value) => { chosenGrouping.value = value }
+const loadItems = async (offset = 0) => {
+  request?.abort()
+  const current = new AbortController()
+  request = current
+  loading.value = true
+  listError.value = null
+  try {
+    const page = await api('/items', { params: { ...listParams.value, offset }, signal: current.signal })
+    items.value = offset === 0 ? page : [...items.value, ...page]
+    hasEnded.value = page.length < PAGE_SIZE
+  } catch (error) {
+    if (!isAbort(error)) listError.value = error.message
+  } finally {
+    if (request === current) loading.value = false
   }
-])
+}
+
+// The total also changes when something was copied or deleted.
+watch(() => props.stats && JSON.stringify([listParams.value, counts.value.total]), (key) => {
+  if (!key) return
+  // A page of the previous selection must not arrive in between.
+  request?.abort()
+  loading.value = true
+  clearTimeout(loadTimer)
+  loadTimer = setTimeout(loadItems, LOAD_DELAY_MS)
+}, { immediate: true })
 
 const openItem = (item) => {
   emit('load-item', item.id)
   emit('close')
 }
 
-const closePeriod = () => {
-  periodRequest?.abort()
-  period.value = null
-}
-
-const openPeriod = (bar) => {
-  periodRequest?.abort()
-  period.value = bar
-  periodItems.value = []
-  periodEnded.value = false
-  loadPeriodItems()
-}
-
-const loadPeriodItems = async () => {
-  const request = new AbortController()
-  periodRequest = request
-  loadingPeriod.value = true
-  try {
-    const page = await api('/items', {
-      params: {
-        added_from: period.value.from,
-        added_to: period.value.to,
-        offset: periodItems.value.length,
-        count: PERIOD_PAGE,
-        compact: true
-      },
-      signal: request.signal
-    })
-    periodItems.value.push(...page)
-    periodEnded.value = page.length < PERIOD_PAGE
-  } catch (error) {
-    if (isAbort(error)) return
-    console.error('Failed to load the items:', error)
-    periodEnded.value = true
-  } finally {
-    if (periodRequest === request) loadingPeriod.value = false
-  }
-}
-
-const createBarChart = (canvas, options = {}) => new Chart(canvas, {
-  type: 'bar',
-  data: { labels: [], datasets: [] },
-  options: {
-    animation: false,
-    responsive: true,
-    maintainAspectRatio: false,
-    interaction: { mode: 'index', intersect: false },
-    plugins: { legend: { display: false } },
-    scales: {
-      x: { stacked: true, grid: { display: false }, ticks: { maxRotation: 0, autoSkipPadding: 12 } },
-      y: { stacked: true, beginAtZero: true, ticks: { precision: 0 } }
-    },
-    ...options
-  }
-})
-
-const updateCharts = () => {
-  if (!props.stats || !historyCanvas.value) return
-  if (charts.value.length === 0) {
-    charts.value = [
-      createBarChart(historyCanvas.value, {
-        plugins: { legend: { position: 'bottom' } },
-        onClick: (_, elements) => {
-          const bar = bars.value[elements[0]?.index]
-          if (bar?.total) openPeriod(bar)
-        }
-      }),
-      createBarChart(hourCanvas.value),
-      createBarChart(weekdayCanvas.value)
-    ]
-  }
-  const { byHour, byWeekday } = props.stats
-  const data = [
-    {
-      labels: bars.value.map(bar => bar.title),
-      datasets: KINDS.map(({ id, label, color }) => ({
-        label,
-        data: bars.value.map(bar => bar[id]),
-        backgroundColor: color
-      }))
-    },
-    {
-      labels: byHour.map((_, hour) => `${String(hour).padStart(2, '0')}:00`),
-      datasets: [{ label: 'New items', data: byHour, backgroundColor: '#3b82f6' }]
-    },
-    {
-      labels: WEEKDAYS,
-      datasets: [{ label: 'New items', data: byWeekday, backgroundColor: '#3b82f6' }]
-    }
-  ]
-  charts.value.forEach((chart, index) => {
-    chart.data = data[index]
-    chart.update()
-  })
-}
-
-watch([() => props.stats, range, chosenGrouping], updateCharts, { flush: 'post' })
-onMounted(updateCharts)
-
 onUnmounted(() => {
-  periodRequest?.abort()
-  charts.value.forEach(chart => chart.destroy())
+  clearTimeout(loadTimer)
+  request?.abort()
 })
 </script>
 
 <style scoped>
-.panel {
-  @apply border border-gray-200 rounded-xl p-4;
-}
-
-.title {
-  @apply text-sm font-medium text-gray-700;
+.link {
+  @apply text-xs text-blue-600 hover:underline;
 }
 
 .row {
-  @apply w-full flex items-center gap-3 px-2 py-1.5 rounded-lg text-xs text-gray-700 hover:bg-gray-50;
+  @apply w-full flex items-center gap-3 px-2 -mx-2 py-1.5 rounded-md text-xs text-gray-800 hover:bg-gray-50;
+  width: calc(100% + 1rem);
 }
 
 .spinner {

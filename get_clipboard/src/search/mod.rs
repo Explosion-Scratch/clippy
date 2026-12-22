@@ -56,6 +56,7 @@ pub enum SortOrder {
     #[default]
     Date,
     Copies,
+    Size,
     Type,
     Relevance,
 }
@@ -77,6 +78,11 @@ pub struct SearchOptions {
     pub to: Option<OffsetDateTime>,
     /// First and last local day on which the items were copied for the first time.
     pub added: Option<(Date, Date)>,
+    /// First and last local hour (0-23) in which they were copied for the first
+    /// time. The range continues after midnight if the last hour is lower.
+    pub added_hours: Option<(u8, u8)>,
+    /// The same for days of the week, from 1 for Monday to 7 for Sunday.
+    pub added_weekdays: Option<(u8, u8)>,
     pub sort: SortOrder,
     pub order: SortDirection,
     pub regex: bool,
@@ -167,9 +173,7 @@ pub fn search(
     let wanted = options.offset.saturating_add(limit);
     let is_match = |record: &SearchIndexRecord| {
         in_range(record, options.from.as_ref(), options.to.as_ref())
-            && options.added.is_none_or(|(first, last)| {
-                (first..=last).contains(&to_local(record.first_seen).date())
-            })
+            && was_added_in_range(record, options)
             && options.filter.matches(record)
             && matcher.matches(record)
     };
@@ -193,6 +197,7 @@ pub fn search(
     match options.sort {
         SortOrder::Date => {}
         SortOrder::Copies => matches.sort_by_key(|(_, record)| Reverse(record.copy_count)),
+        SortOrder::Size => matches.sort_by_key(|(_, record)| Reverse(record.byte_size)),
         SortOrder::Type => matches.sort_by_key(|(_, record)| record.kind.as_str()),
         SortOrder::Relevance => {
             let query = query.to_lowercase();
@@ -229,6 +234,30 @@ fn in_range(
         (None, Some(end)) => record.last_seen <= *end,
         (None, None) => true,
     }
+}
+
+fn was_added_in_range(record: &SearchIndexRecord, options: &SearchOptions) -> bool {
+    if options.added.is_none() && options.added_hours.is_none() && options.added_weekdays.is_none()
+    {
+        return true;
+    }
+    let added = to_local(record.first_seen);
+    let weekday = added.weekday().number_from_monday();
+    options
+        .added
+        .is_none_or(|(first, last)| (first..=last).contains(&added.date()))
+        && is_in_cycle(added.hour(), options.added_hours)
+        && is_in_cycle(weekday, options.added_weekdays)
+}
+
+fn is_in_cycle(value: u8, range: Option<(u8, u8)>) -> bool {
+    range.is_none_or(|(first, last)| {
+        if first <= last {
+            (first..=last).contains(&value)
+        } else {
+            value >= first || value <= last
+        }
+    })
 }
 
 fn contains_format(formats: &[String], needle: &str) -> bool {
@@ -405,6 +434,16 @@ mod tests {
     #[test]
     fn patterns_keep_their_character_classes() {
         assert_eq!(find(&["a b", "ab"], r"^\S+$", true), ["ab"]);
+    }
+
+    #[test]
+    fn hours_and_weekdays_can_wrap_around() {
+        assert!(is_in_cycle(9, None));
+        assert!(is_in_cycle(17, Some((9, 17))));
+        assert!(!is_in_cycle(18, Some((9, 17))));
+        assert!(is_in_cycle(23, Some((22, 2))));
+        assert!(is_in_cycle(1, Some((22, 2))));
+        assert!(!is_in_cycle(12, Some((22, 2))));
     }
 
     #[test]

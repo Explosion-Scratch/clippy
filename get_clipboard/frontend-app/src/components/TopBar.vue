@@ -37,45 +37,32 @@
     
     <div class="px-4 pt-3 pb-2 flex items-center gap-2 flex-wrap">
       <div class="flex items-center gap-2">
-        <span class="text-xs text-gray-500 font-medium">Types:</span>
-        <button
-          v-for="type in typeOptions"
-          :key="type.value"
-          @click="$emit('toggleType', type.value)"
-          class="px-2.5 py-1 text-xs font-medium rounded-md transition-all"
-          :class="selectedTypes.has(type.value)
-            ? 'bg-stone-500/10 text-black border border-stone-500' 
-            : 'bg-gray-100 text-gray-600 hover:bg-gray-200 border border-transparent'"
-        >
-          {{ type.label }}
-        </button>
+        <span class="text-xs text-gray-500">Show</span>
+        <SegmentedControl
+          label="Types to show"
+          :options="typeOptions"
+          :value="selectedTypes"
+          @select="$emit('toggleType', $event)"
+        />
       </div>
-      
-      <div class="flex items-center gap-2 ml-4">
-        <span class="text-xs text-gray-500 font-medium">Sort by:</span>
-        <button
-          v-for="option in sortOptions"
-          :key="option.value"
-          @click="$emit('sort', option.value)"
-          class="px-2.5 py-1 text-xs font-medium rounded-md transition-all flex items-center gap-1"
-          :class="sortBy === option.value 
-            ? 'bg-stone-500/10 text-black border border-stone-500' 
-            : 'bg-gray-100 text-gray-600 hover:bg-gray-200 border border-transparent'"
+
+      <div class="flex items-center gap-2 ml-2">
+        <span class="text-xs text-gray-500">Sort by</span>
+        <SegmentedControl
+          v-slot="{ option }"
+          label="Sort by"
+          :options="sortOptions"
+          :value="sortBy"
+          @select="$emit('sort', $event)"
         >
-          <span>{{ option.label }}</span>
-          <PhCaretUp 
-            v-if="sortBy === option.value && sortDirection === 'asc'"
-            :size="12"
-            class="text-black"
+          <component
+            :is="sortDirection === 'asc' ? PhCaretUp : PhCaretDown"
+            v-if="sortBy === option.value"
+            :size="10"
           />
-          <PhCaretDown 
-            v-else-if="sortBy === option.value && sortDirection === 'desc'"
-            :size="12"
-            class="text-black"
-          />
-        </button>
+        </SegmentedControl>
       </div>
-      
+
       <div 
         v-if="selectedIds.size > 0" 
         class="flex items-center gap-3 ml-auto text-sm"
@@ -101,6 +88,7 @@
 <script setup>
 import { ref, computed } from 'vue'
 import { PhMagnifyingGlass, PhArrowsClockwise, PhCaretUp, PhCaretDown, PhList } from '@phosphor-icons/vue'
+import SegmentedControl from './SegmentedControl.vue'
 
 const props = defineProps({
   searchQuery: String,
@@ -117,17 +105,17 @@ defineEmits(['update:searchQuery', 'refresh', 'sort', 'toggleType', 'toggleSideb
 const searchInputRef = ref(null)
 
 const typeOptions = [
-  { value: 'text', label: 'Text' },
-  { value: 'files', label: 'Files' },
-  { value: 'image', label: 'Images' },
-  { value: 'html', label: 'HTML' }
+  { value: 'text', label: 'Text', title: 'Only show text items. Several types can be combined.' },
+  { value: 'files', label: 'Files', title: 'Only show copied files. Several types can be combined.' },
+  { value: 'image', label: 'Images', title: 'Only show images. Several types can be combined.' },
+  { value: 'html', label: 'HTML', title: 'Only show items with HTML formatting. Several types can be combined.' }
 ]
 
 const allSortOptions = [
-  { value: 'relevance', label: 'Relevance' },
-  { value: 'date', label: 'Date' },
-  { value: 'copies', label: 'Copies' },
-  { value: 'type', label: 'Type' }
+  { value: 'relevance', label: 'Relevance', title: 'Best matches first. Click again to reverse.' },
+  { value: 'date', label: 'Date', title: 'Last copied first. Click again to reverse.' },
+  { value: 'copies', label: 'Copies', title: 'Most often copied first. Click again to reverse.' },
+  { value: 'type', label: 'Type', title: 'Grouped by type. Click again to reverse.' }
 ]
 
 const sortOptions = computed(() => {

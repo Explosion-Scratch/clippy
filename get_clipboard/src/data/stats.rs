@@ -21,6 +21,9 @@ pub struct Stats {
     pub type_counts: BTreeMap<&'static str, usize>,
     /// New items per day, from the first day to today without gaps.
     pub history: Vec<Day>,
+    /// New items per hour, only for hours that have any: position of the day in
+    /// `history`, hour, and the number of text, image, file and other items.
+    pub activity: Vec<[usize; 6]>,
     pub active_days: usize,
     pub average_per_day: f64,
     pub busiest_day: Option<Day>,
@@ -84,6 +87,7 @@ impl Day {
 pub fn compute(records: &[Arc<SearchIndexRecord>], now: OffsetDateTime) -> Stats {
     let today = to_local(now).date();
     let mut days: BTreeMap<Date, Day> = BTreeMap::new();
+    let mut hours: BTreeMap<(Date, u8), [usize; 4]> = BTreeMap::new();
     let mut type_counts = BTreeMap::from([("text", 0), ("image", 0), ("file", 0), ("html", 0)]);
     let mut by_hour = [0; 24];
     let mut by_weekday = [0; 7];
@@ -93,6 +97,13 @@ pub fn compute(records: &[Arc<SearchIndexRecord>], now: OffsetDateTime) -> Stats
         days.entry(date)
             .or_insert_with(|| Day::empty(date))
             .add(&record.kind);
+        let kind_position = match record.kind {
+            EntryKind::Text => 0,
+            EntryKind::Image => 1,
+            EntryKind::File => 2,
+            EntryKind::Other => 3,
+        };
+        hours.entry((date, first_seen.hour())).or_default()[kind_position] += 1;
         *type_counts.entry(record.kind.as_str()).or_default() += 1;
         if record
             .detected_formats
@@ -105,11 +116,19 @@ pub fn compute(records: &[Arc<SearchIndexRecord>], now: OffsetDateTime) -> Stats
         by_weekday[usize::from(first_seen.weekday().number_days_from_monday())] += 1;
     }
 
+    let first_day = days.keys().next().copied();
+    let activity = hours
+        .into_iter()
+        .filter_map(|((date, hour), [text, image, file, other])| {
+            let day = usize::try_from((date - first_day?).whole_days()).ok()?;
+            Some([day, usize::from(hour), text, image, file, other])
+        })
+        .collect();
     let active_days = days.len();
     let busiest_day = days.values().max_by_key(|day| day.total).cloned();
     let mut history = Vec::new();
     let (mut streak, mut longest_streak, mut current_streak) = (0, 0, 0);
-    let mut next = days.keys().next().copied();
+    let mut next = first_day;
     let last = days.keys().next_back().copied().map(|date| date.max(today));
     while let (Some(date), Some(last)) = (next, last) {
         match days.remove(&date) {
@@ -142,6 +161,7 @@ pub fn compute(records: &[Arc<SearchIndexRecord>], now: OffsetDateTime) -> Stats
         active_days,
         average_per_day: records.len() as f64 / history.len().max(1) as f64,
         history,
+        activity,
         busiest_day,
         current_streak,
         longest_streak,
@@ -203,6 +223,10 @@ mod tests {
 
         assert_eq!(stats.history.len(), 8);
         assert_eq!(stats.active_days, 5);
+        assert_eq!(stats.activity.len(), 5);
+        for [day, _, text, ..] in &stats.activity {
+            assert_eq!(stats.history[*day].text, *text);
+        }
         assert_eq!(stats.total_copies, 10);
         assert_eq!(stats.current_streak, 2);
         assert_eq!(stats.longest_streak, 3);
